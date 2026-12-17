@@ -1,0 +1,838 @@
+"""棚を描く部品。見えている分だけを描くので、冊数が増えても重くならない。"""
+import threading
+import zlib
+from bisect import bisect_right
+from collections import OrderedDict
+from functools import lru_cache
+
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen,
+                           QPixmap, QPolygonF)
+from PySide6.QtWidgets import QAbstractScrollArea, QToolTip
+
+from library import FAILED, READY, issue_lines, split_issue
+
+HEADER, BOARD, GAP, MARGIN = 40, 24, 14, 26
+LINE_GAP = 10       # 同じ作品の段と段の間
+TITLE_X = 48        # 見出しの文字の左端
+INDENT = 22         # 子棚の見出しの字下げ
+ALL_LINES = 0       # 段数「すべて」
+CACHE_BYTES = 160 * 1024 * 1024
+
+WALL = QColor('#2b211b')
+TITLE = QColor('#f6ead9')
+MUTED = QColor('#b9a28a')
+ACCENT = QColor('#ffb454')
+PLACEHOLDERS = ['#5b6f82', '#7a5c68', '#5f7560', '#80694c', '#625f85', '#4f7577']
+SIDEWAYS = set('ー～〜-‐―…‥()（）[]［］【】「」『』<>＜＞=＝:：')   # 縦書きの背で横倒しにする文字
+
+_fonts = {}
+
+
+def ui_font(size, bold=False):
+    """(フォント, 寸法)。作り直すと重いので使い回す。"""
+    if (size, bold) not in _fonts:
+        font = QFont('Yu Gothic UI')
+        font.setPixelSize(size)
+        font.setBold(bold)
+        _fonts[size, bold] = font, QFontMetrics(font)
+    return _fonts[size, bold]
+
+
+@lru_cache(maxsize=20000)
+def fit_text(text, size, bold, width):
+    """幅に収まるように省略した文字と、その幅。"""
+    metrics = ui_font(size, bold)[1]
+    if metrics.horizontalAdvance(text) > width:
+        text = metrics.elidedText(text, Qt.ElideRight, width)
+    return text, metrics.horizontalAdvance(text)
+
+
+def base_color(book):
+    return QColor(PLACEHOLDERS[zlib.crc32(book.series_key.encode('utf-8', 'replace')) % len(PLACEHOLDERS)])
+
+
+class ThumbLoader(QObject):
+    """表紙画像を裏のスレッドで読む。画面から外れた依頼は捨てる。"""
+    loaded = Signal(object, QImage)
+
+    def __init__(self):
+        super().__init__()
+        self.cond = threading.Condition()
+        self.wanted = OrderedDict()
+        self.busy = set()
+        self.closing = False
+        for _ in range(2):
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def request(self, items):
+        """items: {(本のpath, 背表紙か): (画像のパス, 幅, 高さ)}"""
+        with self.cond:
+            self.wanted = OrderedDict((k, v) for k, v in items.items() if k not in self.busy)
+            self.cond.notify_all()
+
+    def close(self):
+        with self.cond:
+            self.closing = True
+            self.cond.notify_all()
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while not self.wanted and not self.closing:
+                    self.cond.wait()
+                if self.closing:
+                    return
+                key, (path, w, h) = self.wanted.popitem(last=False)
+                self.busy.add(key)
+            image = QImage(path)
+            if not image.isNull():
+                image = image.scaled(w, h, Qt.IgnoreAspectRatio if key[1] else Qt.KeepAspectRatio,
+                                     Qt.SmoothTransformation)
+                image = image.convertToFormat(QImage.Format_RGB32)
+            with self.cond:
+                self.busy.discard(key)
+                if self.closing:
+                    return
+            self.loaded.emit(key, image)
+
+
+class ShelfView(QAbstractScrollArea):
+    open_book = Signal(object)
+    book_menu = Signal(object, object)      # Book, 画面上の位置
+    shelf_menu = Signal(object, object)     # Series, 画面上の位置
+    collapse_toggled = Signal(object)       # Series
+    visible_changed = Signal(list)          # 見えている本の path
+    thumb_missing = Signal(object)          # 画像が消えていた本
+
+    def __init__(self, store, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.shelves = []
+        self.offsets = {}           # 棚の key -> 横スクロール量
+        self.cover_w = 130
+        self.lines = 1              # 1作品の最大段数 (ALL_LINES で制限なし)
+        self.shelf_lines = {}       # 棚の key -> その棚だけの段数
+        self.collapsed = set()      # 最小化した棚の key
+        self.spines = False         # 背表紙で並べる
+        self.double_click = True
+        self.speed = 1.5            # スクロールの速さ
+        self.layout_rows = []       # 棚ごとの (上端, 高さ, 段数, 1段の冊数)
+        self.tops = []
+        self.total_h = 0
+        self.hover = None           # (棚番号, 本番号)
+        self.hover_row = None
+        self.current = None
+        self.press = None
+        self.cache = OrderedDict()  # (path, 背表紙か) -> (QPixmap, 要求した幅)
+        self.cache_bytes = 0
+        self.books = {}
+        self.anim = None
+        self.last_visible = None
+        self.loader = ThumbLoader()
+        self.loader.loaded.connect(self._thumb_loaded)
+        self.viewport().setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFrameShape(QAbstractScrollArea.NoFrame)
+        self.repaint_timer = QTimer(self, singleShot=True, interval=30)
+        self.repaint_timer.timeout.connect(self.viewport().update)
+
+    # ---- 寸法 ----
+    @property
+    def cell_h(self):
+        return round(self.cover_w * 1.45)
+
+    @property
+    def cell_w(self):
+        return max(18, round(self.cell_h * 0.105)) if self.spines else self.cover_w
+
+    @property
+    def step(self):
+        return self.cell_w + self.spacing
+
+    @property
+    def spacing(self):
+        return 2 if self.spines else 14
+
+    @property
+    def line_h(self):
+        return self.cell_h + BOARD + LINE_GAP
+
+    def _relayout(self):
+        """棚ごとの段数と位置を決める。1段で収まる作品は1段のまま。"""
+        fit = max(1, (self.viewport().width() - MARGIN * 2 + self.spacing) // self.step)
+        y, rows = 0, []
+        for s in self.shelves:
+            limit = self.shelf_lines.get(s.key, self.lines)
+            n = len(s.books)
+            need = -(-n // fit)
+            lines = need if limit == ALL_LINES else min(need, limit)
+            per_line = fit if lines == need else -(-n // lines)
+            if s.parent and s.parent_key in self.collapsed:
+                height = 0          # 最小化した親棚の中
+            elif s.heading or s.key in self.collapsed:
+                height = HEADER + 4
+            else:
+                height = HEADER + lines * self.line_h - LINE_GAP + GAP
+            rows.append((y, height, lines, per_line))
+            y += height
+        self.layout_rows, self.tops, self.total_h = rows, [r[0] for r in rows], y
+        bar = self.verticalScrollBar()
+        bar.setRange(0, max(0, y - self.viewport().height()))
+        bar.setPageStep(self.viewport().height())
+        bar.setSingleStep(60)
+
+    def relayout(self, change=lambda: None):
+        """見ている棚の位置を保ったまま、並べ方を変える。"""
+        anchor, row = None, self._row_at(0)
+        if row is not None:
+            top, height = self.layout_rows[row][:2]
+            anchor = self.shelves[row].key, (self.verticalScrollBar().value() - top) / height
+        change()
+        self._relayout()
+        for s, (top, height, _, _) in zip(self.shelves, self.layout_rows):
+            if anchor and s.key == anchor[0]:
+                self.verticalScrollBar().setValue(round(top + anchor[1] * height))
+                break
+        self.last_visible = None
+        self.viewport().update()
+
+    def _is_open(self, row):
+        """本が並んで見える棚か。"""
+        s = self.shelves[row]
+        return not s.heading and s.key not in self.collapsed and self.layout_rows[row][1] > 0
+
+    def _indent(self, row):
+        return INDENT if self.shelves[row].parent else 0
+
+    def _max_offset(self, row):
+        if not self._is_open(row):
+            return 0
+        per_line = self.layout_rows[row][3]
+        return max(0, MARGIN * 2 + per_line * self.step - self.spacing - self.viewport().width())
+
+    def _offset(self, row):
+        return min(self.offsets.get(self.shelves[row].key, 0), self._max_offset(row))
+
+    def _top(self, row):
+        return self.tops[row] - self.verticalScrollBar().value()
+
+    def _book_rect(self, row, i):
+        line, col = divmod(i, self.layout_rows[row][3])
+        return QRectF(MARGIN + col * self.step - self._offset(row),
+                      self._top(row) + HEADER + line * self.line_h, self.cell_w, self.cell_h)
+
+    def _row_at(self, y):
+        y += self.verticalScrollBar().value()
+        return bisect_right(self.tops, y) - 1 if self.shelves and 0 <= y < self.total_h else None
+
+    def _hit(self, pos):
+        """その位置の本を (棚番号, 本番号) で返す。"""
+        row = self._row_at(pos.y())
+        if row is None or not self._is_open(row):
+            return None
+        _, _, lines, per_line = self.layout_rows[row]
+        line = int((pos.y() - self._top(row) - HEADER) // self.line_h)
+        col = int((pos.x() + self._offset(row) - MARGIN) // self.step)
+        i = line * per_line + col
+        if 0 <= line < lines and 0 <= col < per_line and i < len(self.shelves[row].books):
+            slack = self.spacing if self.spines else 0      # 背表紙は細いので、すき間も本の一部とみなす
+            if self._book_rect(row, i).adjusted(0, 0, slack, 0).contains(pos):
+                return row, i
+        return None
+
+    def _header(self, row):
+        """見出しの文字と配置。(作品名, 冊数など, 作品名の幅, 補足の幅, 横スクロールバーの範囲)"""
+        s = self.shelves[row]
+        width = self.viewport().width()
+        limit = self._max_offset(row)
+        texts = ('%d棚' % s.heading, '%d冊' % s.total) if s.heading else ('%d冊' % len(s.books), s.publisher, s.author)
+        note, note_w = fit_text('   '.join(filter(None, texts)),
+                                13, False, max(260, min(460, int(width * 0.4))))
+        left = TITLE_X + self._indent(row)
+        room = width - MARGIN - left - note_w - 12 - (200 if limit else 0)
+        name, name_w = fit_text(s.name, 17, True, max(60, room))
+        track = None
+        if limit:
+            x = left + name_w + 12 + note_w + 28
+            track = QRectF(x, self._top(row) + HEADER / 2 - 6, max(80, width - MARGIN - x), 8)
+        return name, note, name_w, note_w, track
+
+    def _thumb(self, row, track):
+        """横スクロールバーのつまみ。"""
+        limit, width = self._max_offset(row), self.viewport().width()
+        size = max(36, track.width() * width / (width + limit))
+        return QRectF(track.x() + (track.width() - size) * self._offset(row) / limit, track.y(), size, track.height())
+
+    def _arrow_rects(self, row):
+        """棚の左右端に出す送りボタン。"""
+        offset, limit = self._offset(row), self._max_offset(row)
+        body = self.layout_rows[row][1] - HEADER - GAP - BOARD
+        y = self._top(row) + HEADER + body / 2 - 22
+        rects = {}
+        if offset > 0:
+            rects[-1] = QRectF(8, y, 44, 44)
+        if offset < limit:
+            rects[1] = QRectF(self.viewport().width() - 52, y, 44, 44)
+        return rects
+
+    def _control_at(self, pos):
+        """その位置の操作部品: ('arrow', 棚, 向き) / ('track', 棚, 範囲) / ('title', 棚, None)"""
+        row = self._row_at(pos.y())
+        if row is None:
+            return None
+        for side, rect in self._arrow_rects(row).items():
+            if rect.contains(pos):
+                return 'arrow', row, side
+        if pos.y() - self._top(row) < HEADER:
+            _, _, name_w, note_w, track = self._header(row)
+            if track and track.adjusted(-4, -10, 4, 10).contains(pos):
+                return 'track', row, track
+            if pos.x() < TITLE_X + self._indent(row) + name_w + 12 + note_w + 8:
+                return 'title', row, None
+        return None
+
+    # ---- 外からの操作 ----
+    def set_shelves(self, shelves):
+        selected = self.current_book()
+
+        def change():
+            self.shelves = shelves
+            self.books = {b.path: b for s in shelves for b in s.books}
+            self.hover = self.hover_row = self.current = self.press = None
+            for i, s in enumerate(shelves):
+                if selected and self.current is None:
+                    self.current = next(((i, j) for j, b in enumerate(s.books) if b.path == selected.path), None)
+        self.relayout(change)
+
+    def set_cover_width(self, width):
+        self.relayout(lambda: setattr(self, 'cover_w', width))
+
+    def set_lines(self, lines):
+        self.relayout(lambda: setattr(self, 'lines', lines))
+
+    def set_spines(self, on):
+        self.relayout(lambda: setattr(self, 'spines', on))
+
+    def forget_thumb(self, path):
+        for key in ((path, False), (path, True)):
+            old = self.cache.pop(key, None)
+            if old:
+                self.cache_bytes -= self._cost(old[0])
+        if path in self.books:
+            self.repaint_timer.start()
+
+    def jump_to_group(self, group):
+        for i, s in enumerate(self.shelves):
+            if s.group == group:
+                self.verticalScrollBar().setValue(self.tops[i])
+                return
+
+    def current_book(self):
+        if self.current is None:
+            return None
+        row, i = self.current
+        return self.shelves[row].books[i]
+
+    def close_loader(self):
+        self.loader.close()
+
+    # ---- 画像 ----
+    @staticmethod
+    def _cost(pixmap):
+        return pixmap.width() * pixmap.height() * 4
+
+    def _thumb_loaded(self, key, image):
+        book = self.books.get(key[0])
+        if book is None:
+            return
+        if image.isNull():
+            if book.state == READY:
+                self.thumb_missing.emit(book)
+            return
+        old = self.cache.pop(key, None)
+        if old:
+            self.cache_bytes -= self._cost(old[0])
+        pixmap = QPixmap.fromImage(image)
+        pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+        self.cache[key] = pixmap, self.cover_w
+        self.cache_bytes += self._cost(pixmap)
+        while self.cache_bytes > CACHE_BYTES and len(self.cache) > 1:
+            _, (old_pixmap, _) = self.cache.popitem(last=False)
+            self.cache_bytes -= self._cost(old_pixmap)
+        self.repaint_timer.start()
+
+    def _pixmap(self, book, spine, wanted):
+        """手元の画像を返す。ないか大きさが違えば、読み込みを頼む。"""
+        key = book.path, spine
+        cached = self.cache.get(key)
+        if cached:
+            self.cache.move_to_end(key)
+        if book.state == READY and (cached is None or cached[1] != self.cover_w):
+            ratio = self.devicePixelRatioF()
+            path = self.store.spine_path(book) if spine else self.store.thumb_path(book)
+            wanted[key] = path, round((self.cell_w if spine else self.cover_w) * ratio), round(self.cell_h * ratio)
+        return cached[0] if cached else None
+
+    # ---- 描画 ----
+    def paintEvent(self, event):
+        p = QPainter(self.viewport())
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        width, height = self.viewport().width(), self.viewport().height()
+        p.fillRect(self.viewport().rect(), WALL)
+        wanted, visible = {}, []
+        first = self._row_at(0)
+        for row in range(len(self.shelves) if first is None else first, len(self.shelves)):
+            if self._top(row) >= height:
+                break
+            if not self.layout_rows[row][1]:
+                continue
+            self._paint_header(p, row)
+            if not self._is_open(row):
+                continue
+            offset = self._offset(row)
+            books = self.shelves[row].books
+            _, _, lines, per_line = self.layout_rows[row]
+            lo = max(0, int((offset - MARGIN) // self.step))
+            hi = min(per_line - 1, int((offset + width - MARGIN) // self.step))
+            for line in range(lines):
+                y = self._top(row) + HEADER + line * self.line_h
+                if y >= height or y + self.line_h < 0:
+                    continue
+                self._paint_board(p, y + self.cell_h, width)
+                for i in range(line * per_line + lo, min(len(books), line * per_line + hi + 1)):
+                    book = books[i]
+                    visible.append(book.path)
+                    if self.spines:
+                        real = bool(book.spine) and book.path not in self.store.plain_spines
+                        self._paint_spine(p, row, i, book, self._pixmap(book, True, wanted) if real else None)
+                    else:
+                        self._paint_book(p, row, i, book, self._pixmap(book, False, wanted))
+            if row == self.hover_row:
+                self._paint_arrows(p, row)
+        if self.spines and self.hover:
+            self._paint_preview(p, wanted)
+        p.end()
+        self.loader.request(wanted)
+        if visible != self.last_visible:
+            self.last_visible = visible
+            self.visible_changed.emit(visible)
+
+    def _paint_header(self, p, row):
+        y = self._top(row)
+        s, indent = self.shelves[row], self._indent(row)
+        is_open = s.key not in self.collapsed
+        name, note, name_w, note_w, track = self._header(row)
+        if s.heading:
+            p.fillRect(QRectF(0, y + 1, self.viewport().width(), HEADER), QColor('#46342a'))
+            p.fillRect(QRectF(0, y + 1, 5, HEADER), ACCENT)
+        elif not is_open:
+            p.fillRect(QRectF(0, y, self.viewport().width(), HEADER), QColor(255, 255, 255, 10))
+        c = QPointF(MARGIN + 7 + indent, y + HEADER / 2 - 2)
+        points = ((-6, -3), (6, -3), (0, 5)) if is_open else ((-3, -6), (-3, 6), (5, 0))
+        triangle = QPainterPath()
+        triangle.addPolygon(QPolygonF([c + QPointF(*q) for q in points]))
+        p.fillPath(triangle, ACCENT if self.hover_row == row else MUTED)
+        p.setFont(ui_font(17, True)[0])
+        p.setPen(TITLE)
+        p.drawText(QRectF(TITLE_X + indent, y, name_w + 4, HEADER - 4), Qt.AlignVCenter | Qt.AlignLeft, name)
+        p.setFont(ui_font(13)[0])
+        p.setPen(MUTED)
+        p.drawText(QRectF(TITLE_X + indent + name_w + 12, y + 1, note_w + 4, HEADER - 4),
+                   Qt.AlignVCenter | Qt.AlignLeft, note)
+        if track:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor('#1a1410'))
+            p.drawRoundedRect(track, 4, 4)
+            p.setBrush(ACCENT if self.hover_row == row else QColor('#7d624a'))
+            p.drawRoundedRect(self._thumb(row, track), 4, 4)
+
+    def _paint_board(self, p, by, width):
+        shade = QLinearGradient(0, by - 26, 0, by)
+        shade.setColorAt(0, QColor(0, 0, 0, 0))
+        shade.setColorAt(1, QColor(0, 0, 0, 80))
+        p.fillRect(QRectF(0, by - 26, width, 26), shade)
+        wood = QLinearGradient(0, by, 0, by + BOARD)
+        wood.setColorAt(0, QColor('#a97c50'))
+        wood.setColorAt(0.12, QColor('#8d6440'))
+        wood.setColorAt(1, QColor('#6d4b2f'))
+        p.fillRect(QRectF(0, by, width, BOARD), wood)
+        under = QLinearGradient(0, by + BOARD, 0, by + BOARD + 9)
+        under.setColorAt(0, QColor(0, 0, 0, 130))
+        under.setColorAt(1, QColor(0, 0, 0, 0))
+        p.fillRect(QRectF(0, by + BOARD, width, 9), under)
+
+    @staticmethod
+    def _cover_rect(cell, pixmap):
+        ratio = pixmap.devicePixelRatio()
+        w, h = pixmap.width() / ratio, pixmap.height() / ratio
+        scale = min(cell.width() / w, cell.height() / h)    # 大きさ変更中は仮に伸縮して見せる
+        w, h = w * scale, h * scale
+        return QRectF(cell.x() + (cell.width() - w) / 2, cell.bottom() - h, w, h)
+
+    def _paint_book(self, p, row, i, book, pixmap):
+        cell = self._book_rect(row, i)
+        if pixmap is not None:
+            rect = self._cover_rect(cell, pixmap)
+        else:
+            rect = QRectF(cell.x(), cell.y() + cell.height() * 0.04, cell.width(), cell.height() * 0.96)
+        if self.hover == (row, i):
+            rect.translate(0, -4)
+        p.fillRect(rect.translated(3, 2), QColor(0, 0, 0, 90))
+        if pixmap is not None:
+            p.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
+        else:
+            self._paint_placeholder(p, rect, book, self.shelves[row].label(book) if self.shelves[row].single else book.title)
+        self._paint_marks(p, row, i, book, cell, rect, 12)
+
+    def _paint_marks(self, p, row, i, book, cell, rect, size):
+        """選択の枠と、棚板の巻数。"""
+        if self.current == (row, i) or self.hover == (row, i):
+            p.setPen(QPen(ACCENT, 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(rect.adjusted(-1, -1, 1, 1))
+        if self.shelves[row].single:
+            if not self.spines:     # 背表紙では背に題名があるので、棚板には書かない
+                self._paint_title(p, QRectF(cell.x() - 4, cell.bottom(), cell.width() + 8, BOARD),
+                                  self.shelves[row].label(book))
+            return
+        if self.spines:
+            lines = issue_lines(book)
+            if lines:
+                p.setFont(ui_font(9)[0])
+                p.setPen(QColor('#fff3e0'))
+                for n, text in enumerate(lines):
+                    p.drawText(QRectF(cell.x() - 4, cell.bottom() + BOARD * n / 2, cell.width() + 8, BOARD / 2),
+                               Qt.AlignCenter, text)
+                return
+            label, width = fit_text(book.label, size, False, 100000)
+        else:
+            while size > 9 and fit_text(book.label, size, False, 100000)[1] > self.cell_w and split_issue(book.title):
+                size -= 1           # 「2024年4・5月合併号」などは、省略せず字を小さくする
+            label, width = fit_text(book.label, size, False, self.cell_w)
+        if width <= self.step:
+            p.setFont(ui_font(size)[0])
+            p.setPen(QColor('#fff3e0'))
+            p.drawText(QRectF(cell.x() - 2, cell.bottom(), cell.width() + 4, BOARD), Qt.AlignCenter, label)
+
+    @staticmethod
+    def _paint_title(p, rect, title):
+        """棚板に題名を書く。1行に収まらなければ字を小さくして2行にする。"""
+        p.setPen(QColor('#fff3e0'))
+        width = int(rect.width())
+        if fit_text(title, 12, False, 100000)[1] <= width:
+            p.setFont(ui_font(12)[0])
+            p.drawText(rect, Qt.AlignCenter, title)
+            return
+        font, metrics = ui_font(10)
+        cut = len(title)
+        while cut > 1 and metrics.horizontalAdvance(title[:cut]) > width:
+            cut -= 1
+        p.setFont(font)
+        half = rect.height() / 2
+        for n, text in enumerate((title[:cut], fit_text(title[cut:].strip(), 10, False, width)[0])):
+            p.drawText(QRectF(rect.x(), rect.y() + half * n, rect.width(), half), Qt.AlignCenter | Qt.TextDontClip, text)
+
+    def _paint_spine(self, p, row, i, book, pixmap):
+        cell = self._book_rect(row, i)
+        rect = cell.translated(0, -6) if self.hover == (row, i) else cell
+        if pixmap is not None:
+            p.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
+        else:
+            color = QColor(book.color) if book.color else base_color(book)
+            p.fillRect(rect, color)
+            s = self.shelves[row]
+            self._paint_vertical(p, rect, *((s.label(book), '') if s.single else (s.name, book.label)), color)
+        shade = QLinearGradient(rect.left(), 0, rect.right(), 0)    # 背の丸み
+        for at, value in ((0, QColor(0, 0, 0, 95)), (0.2, QColor(255, 255, 255, 35)), (0.6, QColor(0, 0, 0, 0)),
+                          (1, QColor(0, 0, 0, 85))):
+            shade.setColorAt(at, value)
+        p.fillRect(rect, shade)
+        self._paint_marks(p, row, i, book, cell, rect, 11)
+
+    def _paint_vertical(self, p, rect, name, label, color):
+        """背に書名を縦書きし、下に巻数を入れる。"""
+        p.setPen(QColor('#241a12') if color.lightness() > 140 else QColor('#fffaf2'))
+        size = max(9, min(round(rect.width() * 0.62), 20))
+        room = rect.height() - size * 0.7 - 30
+        chars = [c for c in name if not c.isspace()]
+        step = size * 1.12
+        if len(chars) * step > room:        # 長い書名は字を小さくし、それでも余れば切る
+            size = max(8, int(room / len(chars) / 1.08))
+            step = size * 1.08
+            chars = chars[:int(room // step)]
+        p.setFont(ui_font(size, True)[0])
+        y = rect.y() + size * 0.7
+        for c in chars:
+            box = QRectF(rect.x() - 4, y, rect.width() + 8, step)
+            if c in SIDEWAYS:
+                p.save()
+                p.translate(box.center())
+                p.rotate(90)
+                p.drawText(QRectF(-20, -20, 40, 40), Qt.AlignCenter, c)
+                p.restore()
+            else:
+                p.drawText(box, Qt.AlignCenter, c)
+            y += step
+        if fit_text(label, 11, True, 100000)[1] <= rect.width():
+            p.setFont(ui_font(11, True)[0])
+            p.drawText(QRectF(rect.x() - 2, rect.bottom() - 24, rect.width() + 4, 16), Qt.AlignCenter, label)
+
+    def _paint_preview(self, p, wanted):
+        """背表紙に触れたとき、横に表紙を出す。"""
+        row, i = self.hover
+        pixmap = self._pixmap(self.shelves[row].books[i], False, wanted)
+        if pixmap is None:
+            return
+        spine = self._book_rect(row, i)
+        x = spine.right() + 12
+        if x + self.cover_w > self.viewport().width() - 8:
+            x = spine.left() - 12 - self.cover_w
+        rect = self._cover_rect(QRectF(x, spine.y() - 6, self.cover_w, self.cell_h), pixmap)
+        p.fillRect(rect.adjusted(-5, -5, 5, 5), QColor(15, 10, 7, 235))
+        p.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
+
+    def _paint_placeholder(self, p, rect, book, title):
+        color = base_color(book)
+        p.fillRect(rect, color)
+        p.fillRect(QRectF(rect.x(), rect.y(), 5, rect.height()), color.darker(130))
+        p.setFont(ui_font(max(11, self.cover_w // 10))[0])
+        p.setPen(QColor('#ffffff'))
+        p.save()
+        p.setClipRect(rect)
+        p.drawText(rect.adjusted(13, 12, -8, -30), Qt.TextWrapAnywhere | Qt.AlignTop | Qt.AlignLeft, title)
+        p.setFont(ui_font(11)[0])
+        note = '表紙なし' if book.state == FAILED else '' if book.state == READY else '読み込み待ち'
+        p.setPen(QColor(255, 255, 255, 190))
+        p.drawText(rect.adjusted(13, 0, -8, -8), Qt.AlignBottom | Qt.AlignLeft, note)
+        p.restore()
+
+    def _paint_arrows(self, p, row):
+        for side, rect in self._arrow_rects(row).items():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(20, 14, 10, 215))
+            p.drawEllipse(rect)
+            c = rect.center()
+            path = QPainterPath(QPointF(c.x() - 4 * side, c.y() - 8))
+            path.lineTo(c.x() + 4 * side, c.y())
+            path.lineTo(c.x() - 4 * side, c.y() + 8)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(TITLE, 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+
+    # ---- 操作 ----
+    def resizeEvent(self, event):
+        self.relayout()
+
+    def scrollContentsBy(self, dx, dy):
+        self._update_hover(QPointF(self.viewport().mapFromGlobal(self.cursor().pos())))
+        self.viewport().update()
+
+    def _set_offset(self, row, value):
+        self.offsets[self.shelves[row].key] = max(0, min(round(value), self._max_offset(row)))
+        self.viewport().update()
+
+    def _stop_slide(self):
+        if self.anim:
+            self.anim.stop()
+
+    def _page(self, row, side):
+        """送りボタン: 見えている冊数ぶん、なめらかに動かす。"""
+        count = max(1, (self.viewport().width() - MARGIN * 2) // self.step - 1)
+        target = self._offset(row) + side * count * self.step
+        key = self.shelves[row].key
+        self.anim = QVariantAnimation(self, duration=220)
+        self.anim.setStartValue(float(self._offset(row)))
+        self.anim.setEndValue(float(max(0, min(target, self._max_offset(row)))))
+
+        def step(value):
+            self.offsets[key] = round(value)
+            self.viewport().update()
+        self.anim.valueChanged.connect(step)
+        self.anim.start()
+
+    def _drag_track(self, row, x, grab):
+        track = self._header(row)[4]
+        if track:
+            size = self._thumb(row, track).width()
+            self._set_offset(row, (x - grab - track.x()) / max(1, track.width() - size) * self._max_offset(row))
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta()
+        pos = event.position()
+        row = self._row_at(pos.y())
+        control = self._control_at(pos)
+        # Shift を押しているか、見出しの横スクロールバーの上なら横に動かす
+        on_track = control is not None and control[0] == 'track'
+        sideways = delta.x() or (delta.y() if event.modifiers() & Qt.ShiftModifier or on_track else 0)
+        if sideways and row is not None:
+            self._stop_slide()
+            self._set_offset(row, self._offset(row) - sideways / 120 * 150 * self.speed)
+        elif not sideways:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() - round(delta.y() / 120 * 130 * self.speed))
+        event.accept()
+
+    def _update_hover(self, pos):
+        inside = self.viewport().rect().contains(pos.toPoint())
+        control = self._control_at(pos) if inside else None
+        hover = self._hit(pos) if inside and not control else None
+        row = self._row_at(pos.y()) if inside else None
+        if (hover, row) != (self.hover, self.hover_row):
+            self.hover, self.hover_row = hover, row
+            self.viewport().update()
+        self.viewport().setCursor(Qt.PointingHandCursor if hover or control else Qt.ArrowCursor)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.position()
+        self._stop_slide()
+        control = self._control_at(pos)
+        if control:
+            kind, row, detail = control
+            if kind == 'arrow':
+                self._page(row, detail)
+            elif kind == 'title':
+                self.collapse_toggled.emit(self.shelves[row])
+            else:
+                thumb = self._thumb(row, detail)
+                # つまみの外を押したら、つまみの中央をそこへ移す
+                grab = pos.x() - thumb.x() if thumb.left() <= pos.x() <= thumb.right() else thumb.width() / 2
+                self._drag_track(row, pos.x(), grab)
+                self.press = ('track', row, grab)
+            return
+        row, hit = self._row_at(pos.y()), self._hit(pos)
+        self.press = ('shelf', row, pos, self._offset(row) if row is not None else 0, hit, False)
+        if hit:
+            self.current = hit
+            self.viewport().update()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self.press and event.buttons() & Qt.LeftButton:
+            if self.press[0] == 'track':
+                self._drag_track(self.press[1], pos.x(), self.press[2])
+                return
+            kind, row, start, offset, hit, dragging = self.press
+            dx = pos.x() - start.x()
+            if dragging or abs(dx) > 8:     # 横に引っぱったら棚を動かす。本は開かない
+                self.press = (kind, row, start, offset, hit, True)
+                if row is not None:
+                    self._set_offset(row, offset - dx)
+            return
+        self._update_hover(pos)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or not self.press:
+            return
+        press, self.press = self.press, None
+        pos = event.position()
+        if press[0] == 'shelf' and not self.double_click:
+            hit, dragging = press[4:]
+            if hit and not dragging and self._hit(pos) == hit:
+                self.open_book.emit(self.shelves[hit[0]].books[hit[1]])
+        self._update_hover(pos)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        if self._control_at(event.position()):      # 見出しや送りボタンの連打は、押した回数だけ効かせる
+            self.mousePressEvent(event)
+            return
+        hit = self._hit(event.position())
+        if hit and self.double_click:
+            self.current = hit
+            self.open_book.emit(self.shelves[hit[0]].books[hit[1]])
+
+    def contextMenuEvent(self, event):
+        pos, where = QPointF(event.pos()), event.globalPos()
+        hit = self._hit(pos)
+        if event.reason() == event.Reason.Keyboard:
+            hit = self.current
+            if hit:
+                where = self.viewport().mapToGlobal(self._book_rect(*hit).center().toPoint())
+        if hit:
+            self.current = hit
+            self.viewport().update()
+            self.book_menu.emit(self.shelves[hit[0]].books[hit[1]], where)
+        else:
+            row = self._row_at(pos.y())
+            if row is not None:
+                self.shelf_menu.emit(self.shelves[row], where)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.ToolTip:
+            hit = self._hit(QPointF(event.pos()))
+            if hit:
+                book = self.shelves[hit[0]].books[hit[1]]
+                s, error = self.shelves[hit[0]], book.error if book.state == FAILED else ''
+                lines = [book.title, book.publisher, book.author, error]
+                if s.single:
+                    info = s.info(book)
+                    lines = [info['title'], info['circle'] and 'サークル: ' + info['circle'],
+                             info['author'] and '作者: ' + info['author'],
+                             book.title if book.title != info['title'] else '', error]
+                QToolTip.showText(event.globalPos(), '\n'.join(filter(None, lines)), self.viewport())
+            else:
+                QToolTip.hideText()
+            return True
+        if event.type() == QEvent.Leave and (self.hover or self.hover_row is not None):
+            self.hover = self.hover_row = None
+            self.viewport().update()
+        return super().viewportEvent(event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        bar = self.verticalScrollBar()
+        if key in (Qt.Key_Return, Qt.Key_Enter) and self.current:
+            self.open_book.emit(self.current_book())
+        elif key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self.shelves:
+            self._move_selection(key)
+        elif key in (Qt.Key_Home, Qt.Key_End):
+            bar.setValue(bar.minimum() if key == Qt.Key_Home else bar.maximum())
+        else:
+            super().keyPressEvent(event)
+
+    def _move_selection(self, key):
+        opened = [r for r in range(len(self.shelves)) if self._is_open(r)]
+        if not opened:
+            return
+        if self.current is None or self.current[0] not in opened:
+            start = self._row_at(0) or 0
+            self.current = next((r for r in opened if r >= start), opened[-1]), 0
+        else:
+            row, i = self.current
+            per_line, count = self.layout_rows[row][3], len(self.shelves[row].books)
+            at = opened.index(row)
+            if key in (Qt.Key_Left, Qt.Key_Right):
+                i = max(0, min(i + (1 if key == Qt.Key_Right else -1), count - 1))
+            elif key == Qt.Key_Down:
+                if i // per_line < (count - 1) // per_line:
+                    i += per_line
+                elif at + 1 < len(opened):
+                    row, i = opened[at + 1], i % per_line
+            elif i >= per_line:
+                i -= per_line
+            elif at > 0:
+                row = opened[at - 1]
+                above, total = self.layout_rows[row][3], len(self.shelves[row].books)
+                i = (total - 1) // above * above + i % per_line
+            self.current = row, min(i, len(self.shelves[row].books) - 1)
+        self._reveal(*self.current)
+
+    def _reveal(self, row, i):
+        bar, height = self.verticalScrollBar(), self.viewport().height()
+        line, col = divmod(i, self.layout_rows[row][3])
+        top = self.tops[row] + (HEADER + line * self.line_h if line else 0)
+        bottom = self.tops[row] + HEADER + (line + 1) * self.line_h
+        if top < bar.value():
+            bar.setValue(top)
+        elif bottom > bar.value() + height:
+            bar.setValue(bottom - height)
+        x, offset = col * self.step, self._offset(row)
+        right = x + self.cell_w + MARGIN * 2 - self.viewport().width()
+        if x < offset or right > offset:
+            self._set_offset(row, x if x < offset else right)
+        self.viewport().update()

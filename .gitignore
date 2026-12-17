@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+
+# 個人の設定・自動で入るライブラリ
+data/
+vendor/

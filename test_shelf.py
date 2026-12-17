@@ -1,0 +1,455 @@
+"""自動テスト: py -3 test_shelf.py"""
+import hashlib
+import io
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [BASE, os.path.join(BASE, 'vendor')]
+from PIL import Image  # noqa: E402
+
+import covers  # noqa: E402
+import library as L  # noqa: E402
+import viewer  # noqa: E402
+
+
+def picture(color, size=(300, 450), fmt='JPEG'):
+    out = io.BytesIO()
+    Image.new('RGB', size, color).save(out, fmt)
+    return out.getvalue()
+
+
+def write_zip(path, files):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, 'w') as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+
+
+def write_folder(path, files):
+    os.makedirs(path, exist_ok=True)
+    for name, data in files.items():
+        with open(os.path.join(path, name), 'wb') as f:
+            f.write(data)
+
+
+def page(*roots, **more):
+    return L.new_page(1, '漫画', roots, **more)
+
+
+RED, BLUE = picture('red'), picture('blue')
+CONTAINER = '<container><rootfiles><rootfile full-path="OEBPS/a.opf"/></rootfiles></container>'
+
+
+def digest(path):
+    with open(path, 'rb') as f:
+        return hashlib.sha1(f.read()).hexdigest()
+
+
+class Names(unittest.TestCase):
+    def test_tag(self):
+        self.assertEqual(L.split_tag('[さ]さよなら絶望先生'), ('さ', 'さよなら絶望先生'))
+        self.assertEqual(L.split_tag('［サ］ 作品'), ('さ', '作品'))
+        self.assertEqual(L.split_tag('[久米田康治] さよなら絶望先生'), ('', '[久米田康治] さよなら絶望先生'))
+        self.assertEqual(L.split_folder_name('[ぎ]銀魂 第01-77巻'), ('ぎ', '銀魂', True))
+        self.assertEqual(L.split_folder_name('[ほ]北斗の拳 全27巻')[1], '北斗の拳')
+        self.assertEqual(L.split_folder_name('100万の命'), ('', '100万の命', False))
+
+    def test_group(self):
+        for kana, name, want in (('ぎ', '銀魂', 'か'), ('', 'ガヴリール', 'か'), ('', 'DEATH NOTE', 'A-Z'),
+                                 ('', '銀魂', '他'), ('ん', 'x', 'わ'), ('ぱ', 'x', 'は')):
+            self.assertEqual(L.GROUPS[L.group_of(kana, name)], want)
+
+    def test_volume(self):
+        for title, series, want in (
+                ('さよなら絶望先生 3', 'さよなら絶望先生', '3'), ('[作者] 作品 第07巻', '作品', '7'),
+                ('20世紀少年 01', '20世紀少年', '1'), ('作品（１４） - 作者', '作品', '14'),
+                ('Yurukyan v12', 'ゆるキャン△', '12'), ('作品 下', '作品', '下'), ('作品 10.5巻', '作品', '10.5'),
+                ('作品 25 - 中村 & 野澤', '作品', '25'), ('外伝', '作品', '外伝')):
+            self.assertEqual(L.parse_volume(title, series)[1], want, title)
+
+    def test_order_and_guess(self):
+        titles = ['作品 10', '作品 2', '作品 外伝', '作品 1']
+        self.assertEqual(sorted(titles, key=lambda t: L.parse_volume(t, '作品')[0]),
+                         ['作品 1', '作品 2', '作品 10', '作品 外伝'])
+        for title in ('作品名 01', '作品名 第1巻', '作品名(3)', '作品名 上', '作品名 v02'):
+            self.assertEqual(L.guess_series(title), '作品名', title)
+
+
+class Viewer(unittest.TestCase):
+    def test_neeview_message(self):
+        path = r'D:\漫画\a & b.zip'
+        self.assertEqual(json.loads(viewer.build_message(45, path)), {'Id': 'LoadAs', 'Args': [path]})
+        new = viewer.build_message(46, path)
+        self.assertEqual(new[:11], b'\x07\0\0\0Restart')
+        self.assertEqual(json.loads(new[15:]), [path])
+        self.assertIsNone(viewer.build_message(44, path))       # 確認していない版には送らない
+        self.assertFalse(viewer.send_to_neeview(r'C:\other\viewer.exe', path))
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, '漫画')
+        self.data = os.path.join(self.tmp.name, 'data')
+        os.makedirs(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def p(self, *names):
+        return os.path.join(self.root, *names)
+
+    def color(self, path, kind='archive'):
+        out = os.path.join(self.data, 't.jpg')
+        covers.create_cover(path, kind, out)
+        with Image.open(out) as im:
+            r, g, b = im.getpixel((5, 5))
+            return 'red' if r > 200 and b < 60 else 'blue' if b > 200 else (r, g, b)
+
+    def test_scan(self):
+        pages = {'%03d.jpg' % i: RED for i in range(3)}
+        for v in (1, 2, 10):
+            write_zip(self.p('[さ]作品', '作品 %d.zip' % v), pages)
+        write_folder(self.p('[さ]作品', '作品 2'), pages)                   # 展開済み
+        write_folder(self.p('[さ]作品', 'まとめ', '作品 3'), pages)          # 入れ子
+        write_folder(self.p('小説', '別作品', '第1巻'), pages)
+        write_zip(self.p('直置き 01.cbz'), pages)
+        write_zip(self.p('直置き 02.cbz'), pages)
+        r = L.scan([page(self.root, self.p('[さ]作品'))])
+        got = {s.name: [b.label for b in s.books] for s in L.build_shelves(r.books)}
+        self.assertEqual(got, {'作品': ['1', '2', '3', '10'], '別作品': ['1'], '直置き': ['1', '2']})
+        self.assertEqual([os.path.basename(p[0]) for p in r.pairs], ['作品 2.zip'])
+        self.assertEqual(len(L.scan([page(self.root)], hide_extracted=False).books), 8)
+
+    def test_store_keeps_unplugged_drive(self):
+        write_zip(self.p('作品', '1.zip'), {'a.jpg': RED})
+        store = L.Store(self.data)
+        books = store.apply_scan(L.scan([page(self.root)]), [page(self.root)])
+        books[0].state = L.READY
+        store.save_cover(books[0])
+        os.rename(self.root, self.root + 'x')       # ドライブが外れた状態
+        books = store.apply_scan(L.scan([page(self.root)]), [page(self.root)])
+        self.assertEqual([b.state for b in books], [L.READY])
+        os.rename(self.root + 'x', self.root)
+        os.remove(self.p('作品', '1.zip'))           # 本当に消えた場合
+        self.assertEqual(store.apply_scan(L.scan([page(self.root)]), [page(self.root)]), [])
+        store.close()
+
+    def test_broken_database(self):
+        os.makedirs(self.data)
+        with open(os.path.join(self.data, 'library.db'), 'wb') as f:
+            f.write(b'broken' * 1000)
+        store = L.Store(self.data)
+        self.assertEqual(store.load(), [])
+        store.close()
+
+    def test_formats(self):
+        files = {'p10.jpg': BLUE, 'p2.jpg': RED, 'readme.txt': b'x', '__MACOSX/a.jpg': b'x'}
+        write_zip(self.p('a.zip'), files)
+        self.assertEqual(self.color(self.p('a.zip')), 'red')
+        write_zip(self.p('b.zip'), {'001.jpg': BLUE, 'cover.jpg': RED})
+        self.assertEqual(self.color(self.p('b.zip')), 'red')
+        write_folder(self.p('日本語 フォルダ'), {'表紙.webp': picture('red', fmt='WEBP'), '1.jpg': BLUE})
+        self.assertEqual(self.color(self.p('日本語 フォルダ'), 'folder'), 'red')
+        write_folder(self.p('src'), {'ページ2.jpg': RED, 'ページ10.jpg': BLUE})
+        target = self.p('日本語♪.7z')
+        subprocess.run([r'C:\Windows\System32\tar.exe', '-a', '-cf', self.p('x.7z'), '-C', self.p('src'), '.'],
+                       check=True)
+        os.rename(self.p('x.7z'), target)
+        self.assertEqual(self.color(target), 'red')
+
+    def test_epub(self):
+        opf = ('<package xmlns="http://www.idpf.org/2007/opf"><metadata><publisher>株式会社ＫＡＤＯＫＡＷＡ</publisher><creator>中村 力斗</creator><creator>野澤ゆき子</creator><meta name="cover" content="c"/></metadata>'
+               '<manifest><item id="c" href="img/z%20z.jpg"/><item id="p" href="p.xhtml"/></manifest>'
+               '<spine><itemref idref="p"/></spine></package>')
+        base = {'META-INF/container.xml': CONTAINER, 'OEBPS/a.opf': opf, 'OEBPS/img/a.jpg': BLUE,
+                'OEBPS/img/z z.jpg': RED, 'OEBPS/p.xhtml': '<svg><image xlink:href="img/z%20z.jpg"/></svg>'}
+        write_zip(self.p('a.epub'), base)
+        self.assertEqual(self.color(self.p('a.epub')), 'red')
+        info = covers.create_cover(self.p('a.epub'), 'archive', os.path.join(self.data, 't.jpg'))
+        self.assertEqual(L.clean_publisher(info['publisher']), 'KADOKAWA')
+        self.assertEqual(L.clean_author(info['authors']), '中村力斗、野澤ゆき子')
+        base['OEBPS/a.opf'] = opf.replace('<meta name="cover" content="c"/>', '')
+        write_zip(self.p('b.epub'), base)
+        self.assertEqual(self.color(self.p('b.epub')), 'red')
+        write_zip(self.p('drm.epub'), {'META-INF/container.xml': CONTAINER, 'META-INF/encryption.xml': '<e/>',
+                                       'OEBPS/a.opf': opf, 'OEBPS/img/z z.jpg': os.urandom(5000)})
+        with self.assertRaisesRegex(covers.CoverError, 'DRM'):
+            self.color(self.p('drm.epub'))
+
+    def test_jacket_scan(self):
+        self.assertEqual(covers.split_jacket(Image.new('RGB', (700, 1000))), (None, None))
+        # 左から 折り返し・表(赤)・背・裏・折り返し
+        jacket = Image.new('RGB', (2060, 1000), 'blue')
+        jacket.paste('red', (300, 0, 985, 1000))
+        jacket.paste('green', (985, 0, 1075, 1000))
+        out = io.BytesIO()
+        jacket.save(out, 'JPEG')
+        write_zip(self.p('j.zip'), {'a.jpg': out.getvalue()})
+        self.assertEqual(self.color(self.p('j.zip')), 'red')
+        front, spine = covers.split_jacket(jacket)
+        self.assertLess(abs(front[2] - 985), 12)        # 折り目の位置を見つけて切る
+        self.assertEqual(covers.split_jacket(jacket, 1.0)[0][2], 2060)
+        self.assertEqual(covers.split_jacket(jacket, -1), (None, None))
+        # 白い余白つきの表紙と、帯だけの画像
+        page = Image.new('RGB', (1800, 1000), 'white')
+        page.paste('red', (600, 30, 1250, 970))
+        out = io.BytesIO()
+        page.save(out, 'JPEG')
+        write_zip(self.p('m.zip'), {'0.jpg': picture('blue', (2000, 200)), 'a.jpg': out.getvalue()})
+        self.assertEqual(self.color(self.p('m.zip')), 'red')
+
+    def test_cover_choice(self):
+        full = Image.new('RGB', (300, 450), 'red')
+        full.paste('blue', (0, 100, 300, 250))
+        full.paste('yellow', (0, 250, 300, 350))
+        out = io.BytesIO()
+        full.save(out, 'JPEG')
+        # カバーを外した本体(単色)より、カラーのカバーを選ぶ
+        for names in (('14_#表紙.jpg', '14_#カバー1.jpg'), ('#_000a.jpg', '#_000b.jpg')):
+            write_zip(self.p('c.zip'), {names[0]: BLUE, names[1]: out.getvalue(), '01_001 (1).jpg': BLUE})
+            self.assertEqual(self.color(self.p('c.zip')), 'red', names)
+        pages = {'%03d.jpg' % i: BLUE for i in range(20)}
+        write_zip(self.p('d.zip'), {**pages, '000.jpg': RED, '015_cover.jpg': BLUE})    # 途中のページ名は無視
+        self.assertEqual(self.color(self.p('d.zip')), 'red')
+
+    def test_pages_and_excludes(self):
+        pages = {'%d.jpg' % i: RED for i in range(3)}
+        write_zip(self.p('[ど]ドラえもん', '1.zip'), pages)
+        write_zip(self.p('[ど]ドラえもん', '[ど]ドラえもんプラス', '1.zip'), pages)
+        write_zip(self.p('小説', '物語', '1.zip'), pages)
+        write_zip(self.p('画集', '1.zip'), pages)
+        write_folder(self.p('単巻'), pages)
+        write_zip(self.p('単巻.zip'), pages)
+        first = page(self.root, excludes=[self.p('画集')])
+        second = L.new_page(2, '小説', [self.p('小説')], [self.p('単巻')])
+        books = L.scan([first, second]).books
+        got = {i: sorted(s.name for s in L.build_shelves([b for b in books if b.page == i])) for i in (1, 2)}
+        self.assertEqual(got, {1: ['ドラえもん', 'ドラえもんプラス'], 2: ['単巻', '物語']})
+
+    def test_duplicates(self):
+        import duplicates as D
+        small = {'%02d.jpg' % i: RED for i in range(20)}
+        large = {'%02d.jpg' % i: picture('red', (800, 1200)) for i in range(20)}
+        for v in (1, 2, 3):
+            write_zip(self.p('[さ]作品', 'v01-03', '作品 %d.zip' % v), small)
+        for v in range(1, 7):
+            write_zip(self.p('[さ]作品', 'v01-06', '作品 %d.zip' % v), large)
+        write_zip(self.p('[さ]作品', '作品 01-06.zip'), small)      # まとめた本は1巻の重複とみなさない
+        shelf, = L.build_shelves(L.scan([page(self.root)]).books)
+        groups = D.find_groups([shelf])
+        self.assertEqual([b[0].label for _, b in groups], ['1', '2', '3'])
+        self.assertEqual(D.covered_folders(shelf, groups), {self.p('[さ]作品', 'v01-03'): (3, [('「v01-06」', '1～3巻')])})
+        self.assertEqual(len(D.find_groups([shelf], [D.group_key(groups[0][1])])), 2)
+        measures = [{'error': '', **covers.measure(b.path, b.kind)} for b in groups[0][1]]
+        self.assertEqual([m['height'] for m in measures], [450, 1200])
+        self.assertEqual([v[0][0] for v in D.judge(measures)], ['画像が小さい', '画像が大きい'])
+        half = {'pages': 10, 'width': 2400, 'height': 1200, 'bytes': 1, 'error': ''}        # 見開き10枚 = 20ページ
+        self.assertEqual(D.judge([measures[1], half]), [[('ほぼ同じ', 0)]] * 2)
+        self.assertIsNone(D.judge([measures[0], None]))
+
+    def test_magazine_issues(self):
+        for title, want in (('[雑誌] 月刊作品 2024年7月号 [DL版]', '2024年7月号'), ('月刊作品 ２０２４年 １０月号', '2024年10月号'),
+                            ('週刊作品 2025年10号', '2025年10号'), ('作品 2024年4・5月合併号', '2024年4・5月合併号'),
+                            ('作品 2024年12月25日号', '2024年12月25日号'), ('作品 2024年春号', '2024年春号'),
+                            ('作品 2024年7月号増刊', '2024年7月号増刊'), ('作品 第3巻 (2024年5月)', '3')):
+            self.assertEqual(L.parse_volume(title, '作品')[1], want, title)
+        self.assertEqual(L.parse_volume('作品 2024年7月号', '作品 2024')[1], '2024年7月号')
+        self.assertEqual(L.guess_series('(一般) [雑誌] 月刊作品 2024年7月号 [DL版]'), '月刊作品')
+        for title, want in (('作品 2024年10月号', ('24年', '10月')), ('作品 2025年10号', ('25年', '10号')),
+                            ('作品 2024年4・5月合併号', ('24年', '4月')), ('作品 2024年春号', ('24年', '春'))):
+            self.assertEqual(L.issue_lines(L.Book('x', 'archive', title, 'k', '作品', '', 0, 0)), want)
+        self.assertIsNone(L.issue_lines(L.Book('x', 'archive', '作品 3巻', 'k', '作品', '', 0, 0)))
+        import duplicates as D
+        for name in ('甲 2023年12月号', '甲 2024年10月号', '甲 2024年2月号', '乙 2024年2月号', '甲 2024年2月号 [DL版]'):
+            write_zip(self.p('[ざ]雑誌', name + '.zip'), {'1.jpg': RED})
+        shelf, = L.build_shelves(L.scan([page(self.root)]).books)
+        self.assertEqual([b.label for b in shelf.books], ['2023年12月号'] + ['2024年2月号'] * 3 + ['2024年10月号'])
+        (_, same), = D.find_groups([shelf])
+        self.assertEqual(sorted(b.title for b in same), ['甲 2024年2月号', '甲 2024年2月号 [DL版]'])
+
+    def test_covered_by_two_folders(self):
+        import duplicates as D
+        for folder, volumes in (('A', (1, 2, 3)), ('B', (3, 4, 5)), ('C', (4, 5, 6))):
+            for v in volumes:
+                write_zip(self.p('[さ]作品', folder, '作品 %d.zip' % v), {'1.jpg': RED})
+        shelf, = L.build_shelves(L.scan([page(self.root)]).books)
+        self.assertEqual(D.covered_folders(shelf, D.find_groups([shelf])),
+                         {self.p('[さ]作品', 'B'): (3, [('「A」', '3巻'), ('「C」', '4～5巻')])})
+
+    def test_find_missing(self):
+        import duplicates as D
+        write_zip(self.p('a.zip'), {'1.jpg': RED})
+        seen, paths = set(), [self.p('a.zip'), self.p('b.zip'), 'Q:' + os.sep + 'x.zip']
+        self.assertEqual(D.find_missing(paths, seen), {self.p('b.zip')})     # 外れているドライブは削除とみなさない
+        os.remove(self.p('a.zip'))
+        self.assertEqual(D.find_missing(paths, seen), set(paths[:2]))
+
+    def test_quick_scan(self):
+        for v in (1, 2):
+            write_folder(self.p('[さ]作品', '作品 %d' % v), {'%d.jpg' % i: RED for i in range(3)})
+        write_zip(self.p('[さ]作品', '作品 1.zip'), {'1.jpg': RED})
+        first = L.scan([page(self.root)])
+        known = {b.path: b.mtime for b in first.books if b.kind == 'folder'}
+        self.assertEqual(len(known), 2)
+        again = L.scan([page(self.root)], known=known)
+        self.assertEqual([b.row() for b in again.books], [b.row() for b in first.books])
+        self.assertEqual(again.pairs, first.pairs)
+        for i in range(3):
+            os.remove(self.p('[さ]作品', '作品 2', '%d.jpg' % i))
+        os.utime(self.p('[さ]作品', '作品 2'), (1, 1))
+        self.assertEqual(len(L.scan([page(self.root)], known=known).books), 1)
+
+    def test_author(self):
+        self.assertEqual(L.clean_author(['入間 人間', 'のん', '入間人間', 'Mary Sue', '']), '入間人間、のん、Mary Sue')
+        store = L.Store(self.data)
+        store.db.execute('ALTER TABLE books DROP COLUMN author')       # v0.3.1 の一覧
+        for name in ('a.epub', 'b.zip'):
+            store.db.execute('INSERT INTO books (path, kind, title, series_name, series_key, kana, mtime, size, state) '
+                             "VALUES (?, 'archive', 't', 's', 'k', '', 1, 1, 1)", (name,))
+        store.close()
+        store = L.Store(self.data)
+        self.assertEqual({b.path: (b.state, b.author) for b in store.load()}, {'a.epub': (0, ''), 'b.zip': (1, '')})
+        store.close()
+
+    def test_chosen_cover(self):
+        write_folder(self.p('b'), {'1.jpg': RED, '2.jpg': BLUE, '3.jpg': RED})
+        out = os.path.join(self.data, 't.jpg')
+        from PIL import Image
+        for image, want in (('2.jpg', 'blue'), ('消えた.jpg', 'red'), (None, 'red')):
+            covers.create_cover(self.p('b'), 'folder', out, image=image)
+            r, _, b = Image.open(out).convert('RGB').resize((1, 1)).getpixel((0, 0))
+            self.assertEqual('blue' if b > r else 'red', want)
+        self.assertTrue(covers.preview_cover(self.p('b'), 'folder', '2.jpg', None)['data'])
+        book, = L.scan([page(self.root)]).books
+        store = L.Store(self.data)
+        store.set_cover_image(book, '2.jpg')
+        store.close()
+        store = L.Store(self.data)
+        self.assertEqual(store.covers, {book.path: '2.jpg'})
+        store.set_cover_image(book, None)
+        self.assertEqual(store.covers, {})
+        store.close()
+
+    def test_single_shelves(self):
+        for title, want in (('(C95) [サークル (作者)] 題名 (元の作品) [DL版]', '題名 (元の作品)'), ('C95 題名', '題名'),
+                            ('【C101】［作者］題名 2', '題名 2'), ('[作者]', '[作者]'), ('C95', 'C95'), ('恋(上)', '恋(上)')):
+            self.assertEqual(L.work_title(title), want)
+        pages = {'%d.jpg' % i: RED for i in range(3)}
+        for names in (('作品甲', '作者A', 'C95 い'), ('作品甲', '作者A', 'C96 あ'), ('作品甲', '作者B', '本', '前半'),
+                      ('作品甲', '直下'), ('[あ]作品乙', '本1'), ('単独',)):
+            write_folder(self.p(*names), pages)
+        p = page(self.root, single=True)
+        books = L.scan([p]).books
+
+        def show(orders={}):
+            return [(s.parent, s.name, [s.label(b) for b in s.books]) for s in
+                    L.build_single_shelves(books, p, orders=orders)]
+        base = [('', '作品乙', ['本1']), ('作品甲', '作者A', ['い', 'あ']), ('作品甲', '作者B', ['前半']),
+                ('作品甲', '分類なし', ['直下']), ('', '分類なし', ['単独'])]
+        self.assertEqual(show(), base)
+        shelves = L.build_single_shelves(books, p)
+        heads = [(s.name, s.heading, s.total) for s in L.with_headings(shelves) if s.heading]
+        self.assertEqual(heads, [('作品甲', 3, 4)])
+        self.assertEqual(shelves[1].places, [self.p('作品甲', '作者A')])
+        self.assertEqual(shelves[3].places, [self.p('作品甲', '直下')])
+        a, b = shelves[1], shelves[2]
+        orders = {a.key: ['c96 あ'], a.parent_key: [b.key, a.key], L.top_key(1): [a.parent_key]}
+        self.assertEqual(show(orders), [('作品甲', '作者B', ['前半']), ('作品甲', '作者A', ['あ', 'い']),
+                                        ('作品甲', '分類なし', ['直下']), base[0], base[4]])
+        # 作品フォルダを1つだけ登録しても、親棚になる
+        q = page(works=[self.p('作品甲')], single=True)
+        got = L.build_single_shelves(L.scan([q]).books, q)
+        self.assertEqual([(s.parent, s.name) for s in got], [(x[0], x[1]) for x in base[1:4]])
+        import duplicates as D
+        self.assertEqual(D.find_groups(shelves), [])
+
+    def test_details(self):
+        for title, want in (('(C95) [サークル (作者)] 題名 (元)', ('作者', 'サークル')), ('C95 [サークル] 題名', ('', 'サークル')),
+                            ('[DL版] [丸（角）] 題名', ('角', '丸')), ('題名 [丸]', ('', '')), ('[丸]', ('', ''))):
+            self.assertEqual(L.name_credits(title), want, title)
+        write_folder(self.p('作品', 'C95 [丸 (角)] 題名'), {'%d.jpg' % i: RED for i in range(3)})
+        p = page(self.root, single=True)
+        book, = L.scan([p]).books
+        store = L.Store(self.data)
+        store.set_details(book, {'title': '新しい題', 'author': ''})
+        store.close()
+        store = L.Store(self.data)
+        shelf, = L.build_single_shelves([book], p, details=store.details)
+        self.assertEqual(shelf.info(book), {'title': '新しい題', 'author': '', 'circle': '丸'})
+        self.assertEqual(shelf.label(book), '新しい題')
+        self.assertTrue(all(w in shelf.search_text(book) for w in ('新しい題', '丸', 'c95', '作品')))
+        store.set_details(book, {})
+        self.assertEqual(shelf.info(book), {'title': '題名', 'author': '角', 'circle': '丸'})
+        self.assertNotIn('新しい題', shelf.search_text(book))
+        store.close()
+
+    def test_find_shift(self):
+        import random
+        from PIL import Image
+
+        def art(seed, size):        # ページごとに違う絵
+            r = random.Random(seed)
+            im = Image.new('L', (6, 8))
+            im.putdata([r.randrange(256) for _ in range(48)])
+            b = io.BytesIO()
+            im.resize(size, Image.Resampling.BICUBIC).convert('RGB').save(b, 'JPEG')
+            return b.getvalue()
+        write_folder(self.p('a'), {'%02d.jpg' % i: art(i, (600, 800)) for i in range(20)})
+        extra = {'0%d_ad.jpg' % i: art(100 + i, (300, 400)) for i in range(3)}
+        write_zip(self.p('b.zip'), {**extra, **{'1%02d.jpg' % i: art(i, (300, 400)) for i in range(20)}})
+        write_folder(self.p('c'), {'%02d.jpg' % i: art(500 + i, (300, 400)) for i in range(20)})
+        a, b, c = ({'path': self.p(n), 'kind': k} for n, k in (('a', 'folder'), ('b.zip', 'archive'), ('c', 'tree')))
+        self.assertEqual(covers.find_shift(a, b, [10, 6, 14]), 3)
+        self.assertEqual(covers.find_shift(b, a, [10]), -3)
+        self.assertIsNone(covers.find_shift(a, c, [10, 6, 14]))
+        self.assertEqual(len(covers.list_pages(**b)['names']), 23)
+        self.assertEqual(covers.read_page(**c, name='05.jpg')['width'], 300)
+
+    def test_rar4_index(self):
+        def block(kind, flags, body=b'', data=b''):
+            return struct.pack('<HBHH', 0, kind, flags, 7 + len(body)) + body + data
+
+        def entry(name, flags=0x8000, data=b'abc'):
+            return block(0x74, flags, struct.pack('<IIBIIBBHI', len(data), 9, 2, 0, 0, 29, 0x33, len(name), 32) + name,
+                         data)
+        path = self.p('a.rar')
+        with open(path, 'wb') as f:
+            f.write(b'Rar!\x1a\x07\x00' + block(0x73, 8, bytes(6)) + entry(b'd\\1.jpg') + entry(b'\x83a.jpg\0xx')
+                    + entry(b'readme.txt') + entry(b'd.jpg', 0x80E0, b'') + entry(b'3.PNG') + block(0x7b, 0x4000))
+        self.assertEqual(covers.count_rar4_images(path), 3)
+
+    def test_bad_books(self):
+        write_zip(self.p('none.zip'), {'a.txt': b'x'})
+        write_zip(self.p('bad_image.zip'), {'a.jpg': b'x' * 100, 'b.jpg': RED})
+        with open(self.p('garbage.rar'), 'wb') as f:
+            f.write(os.urandom(20000))
+        open(self.p('empty.zip'), 'wb').close()
+        for name in ('none.zip', 'garbage.rar', 'empty.zip'):
+            with self.assertRaises(covers.CoverError):
+                self.color(self.p(name))
+        self.assertEqual(self.color(self.p('bad_image.zip')), 'red')    # 次の画像で代用
+
+    def test_originals_untouched(self):
+        write_zip(self.p('作品', '1.zip'), {'a.jpg': RED})
+        write_folder(self.p('作品', '2'), {'%d.jpg' % i: RED for i in range(3)})
+
+        def snapshot():
+            return {os.path.join(d, f): (digest(os.path.join(d, f)),
+                                         os.stat(os.path.join(d, f)).st_mtime_ns)
+                    for d, _, fs in os.walk(self.root) for f in fs}
+        before = snapshot()
+        for b in L.scan([page(self.root)]).books:
+            self.color(b.path, b.kind)
+        self.assertEqual(snapshot(), before)
+
+
+if __name__ == '__main__':
+    unittest.main()
