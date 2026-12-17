@@ -25,10 +25,13 @@ from shelf_view import ALL_LINES, ShelfView
 from viewer import launch
 
 APP_NAME = '漫画本棚'
-VERSION = '0.11.0'
+VERSION = '0.12.0'
 MAX_LINES = 10      # 段数スライダーの上限。その1つ右が「すべて」
 BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
+RATINGS = (('評価: すべて', None), ('★5', 5), ('★4 以上', 4), ('★3 以上', 3), ('★2 以上', 2), ('★1 以上', 1),
+           ('評価なし', 0))
+TEXT_SIZES = (80, 160)      # 見出しと棚板の文字の大きさ (%) の範囲
 CROPS = (('自動', None), ('左端', 0.0), ('少し左', 0.35), ('中央', 0.5), ('少し右', 0.65), ('右端', 1.0),
          ('切り出さない', -1.0))
 
@@ -180,6 +183,7 @@ class MainWindow(QMainWindow):
         self.view.shelf_lines = {k: v for k, v in self.settings['shelf_lines'].items()
                                  if isinstance(v, int) and v >= 0}
         self._apply_operation()
+        self.view.text_scale = self._text_size() / 100
         self.view.collapse_toggled.connect(self._toggle_collapse)
         self.view.shelf_menu.connect(self._shelf_menu)
         self.view.open_book.connect(self.open_book)
@@ -193,6 +197,7 @@ class MainWindow(QMainWindow):
         top.setContentsMargins(12, 8, 12, 8)
         self.search = QLineEdit(clearButtonEnabled=True)
         self.search.setMaximumWidth(280)
+        self.search.setMinimumWidth(170)
         self.search_timer = QTimer(self, singleShot=True, interval=150)
         self.search_timer.timeout.connect(self._apply_filter)
         self.search.textChanged.connect(lambda: self.search_timer.start())
@@ -201,6 +206,10 @@ class MainWindow(QMainWindow):
         self.search_all.setToolTip('開いている本棚だけでなく、すべての本棚から探します')
         self.search_all.toggled.connect(self._search_all_changed)
         top.addWidget(self.search_all)
+        self.search_memo = QCheckBox('メモも検索', checked=self.settings['search_memo'])
+        self.search_memo.setToolTip('巻ごとに書いたメモの言葉でも探します')
+        self.search_memo.toggled.connect(lambda on: (self.settings.update(search_memo=on), self._apply_filter()))
+        top.addWidget(self.search_memo)
         self.exact_tag = None       # 一覧から選んだタグ。「百合」で「百合姫」まで出ないように、全体が同じものだけを探す
         self.search.textEdited.connect(lambda: setattr(self, 'exact_tag', None))
         self.by_tag = QCheckBox('タグで検索')
@@ -208,7 +217,7 @@ class MainWindow(QMainWindow):
         self.by_tag.toggled.connect(self._tag_mode_changed)
         top.addWidget(self.by_tag)
         self.publisher = QComboBox()
-        self.publisher.setMinimumWidth(170)
+        self.publisher.setMinimumWidth(130)
         self.publisher.setToolTip('epub に書かれた出版社か、棚の見出しの右クリックで入力した出版社で絞り込みます')
         self.publisher.currentIndexChanged.connect(lambda: self._apply_filter())
         top.addWidget(self.publisher)
@@ -234,17 +243,37 @@ class MainWindow(QMainWindow):
         self.tag_button.setToolTip('タグの一覧から選んで、その本だけを表示')
         self.tag_button.clicked.connect(self._pick_tag)
         second.addWidget(self.tag_button)
+        second.addSpacing(10)
+        self.favorite_button = QPushButton('♥ お気に入り', checkable=True)
+        self.favorite_button.setToolTip('お気に入りにした本だけを表示します。本の右クリックで追加できます')
+        self.favorite_button.toggled.connect(lambda: self._apply_filter())
+        second.addWidget(self.favorite_button)
+        self.rating = QComboBox()
+        for text, value in RATINGS:
+            self.rating.addItem(text, value)
+        self.rating.setToolTip('付けた評価で絞り込みます')
+        self.rating.currentIndexChanged.connect(lambda: self._apply_filter())
+        second.addWidget(self.rating)
+        second.addSpacing(10)
+        second.addWidget(QLabel('文字'))
+        self.text_slider = QSlider(Qt.Horizontal, minimum=TEXT_SIZES[0] // 10, maximum=TEXT_SIZES[1] // 10,
+                                   value=round(self._text_size() / 10), pageStep=1)
+        self.text_slider.setFixedWidth(80)
+        self.text_slider.setToolTip('棚の見出しと、棚板の巻数・題名の文字の大きさ。本棚ごとに覚えます')
+        self.text_slider.valueChanged.connect(self._text_size_changed)
+        second.addWidget(self.text_slider)
         top.addStretch(1)
-        top.addWidget(QLabel('表紙サイズ'))
+        top.addWidget(QLabel('表紙'))
         self.size_slider = QSlider(Qt.Horizontal, minimum=80, maximum=240, value=self.view.cover_w)
-        self.size_slider.setFixedWidth(100)
+        self.size_slider.setFixedWidth(90)
+        self.size_slider.setToolTip('表紙の大きさ')
         self.size_slider.valueChanged.connect(self.view.set_cover_width)
         top.addWidget(self.size_slider)
         self.lines_label = QLabel()
-        self.lines_label.setFixedWidth(78)
+        self.lines_label.setFixedWidth(68)
         self.lines_slider = QSlider(Qt.Horizontal, minimum=1, maximum=MAX_LINES + 1,
                                     value=self.view.lines or MAX_LINES + 1)
-        self.lines_slider.setFixedWidth(90)
+        self.lines_slider.setFixedWidth(80)
         self.lines_slider.setToolTip('1作品を何段まで並べるか。1段で収まる作品は1段のままです')
         self.lines_slider.valueChanged.connect(self._lines_changed)
         self._lines_changed(self.lines_slider.value())
@@ -324,6 +353,19 @@ class MainWindow(QMainWindow):
         self.view.double_click = self.settings['double_click']
         self.view.speed = max(0.5, min(self.settings['scroll_speed'], 5.0))
 
+    def _text_size(self, page_id=None):
+        size = self.settings['text_sizes'].get(str(page_id or self.settings['page']), 100)
+        return max(TEXT_SIZES[0], min(size if isinstance(size, int) else 100, TEXT_SIZES[1]))
+
+    def _text_size_changed(self, value):
+        sizes = dict(self.settings['text_sizes'])
+        sizes[str(self._page()['id'])] = value * 10
+        if value * 10 == 100:
+            sizes.pop(str(self._page()['id']))
+        self.settings.update(text_sizes=sizes)
+        self.text_slider.setToolTip('棚の見出しと、棚板の巻数・題名の文字の大きさ (%d%%)。本棚ごとに覚えます' % (value * 10))
+        self.view.set_text_scale(value / 10)
+
     def _lines_changed(self, value):
         lines = ALL_LINES if value > MAX_LINES else value
         self.lines_label.setText('段数 ' + (str(lines) if lines else 'すべて'))
@@ -357,6 +399,9 @@ class MainWindow(QMainWindow):
             self.search.clear()
             self.by_tag.setChecked(False)
             self.publisher.setCurrentIndex(0)
+        with QSignalBlocker(self.text_slider):
+            self.text_slider.setValue(round(self._text_size() / 10))
+        self.view.text_scale = self._text_size() / 100
         self._show_page()
         self.view.verticalScrollBar().setValue(0)
 
@@ -416,12 +461,6 @@ class MainWindow(QMainWindow):
 
     def _show_scope(self):
         """タグと出版社の選択肢を、探す範囲に合わせる。"""
-        tagged = any(p['single'] for p in (self.settings['pages'] if self._wide() else [self._page()]))
-        for widget in (self.by_tag, self.tag_button):
-            widget.setVisible(tagged)
-        if not tagged:
-            with QSignalBlocker(self.by_tag):
-                self.by_tag.setChecked(False)
         self._show_placeholder()
         self._fill_publishers()
 
@@ -467,11 +506,13 @@ class MainWindow(QMainWindow):
         panel.deleteLater()
 
     def _escape(self):
-        if self.view.cancel_drag():
+        if self.view.cancel_drag() or self.view.clear_selection():
             return
         self.search.clear()
         self.by_tag.setChecked(False)
         self.publisher.setCurrentIndex(0)
+        self.favorite_button.setChecked(False)
+        self.rating.setCurrentIndex(0)
         self.view.setFocus()
 
     def _has_tags(self, book, words):
@@ -498,21 +539,34 @@ class MainWindow(QMainWindow):
                 self.publisher.addItem(text, data)
             self.publisher.setCurrentIndex(max(0, self.publisher.findData(now)))
 
+    def _marked(self, book):
+        """お気に入りと評価の絞り込みに当てはまるか。"""
+        if self.favorite_button.isChecked() and book.path not in self.store.favorites:
+            return False
+        rating = self.rating.currentData()
+        have = self.store.ratings.get(book.path, 0)
+        return rating is None or (have == 0 if rating == 0 else have >= rating)
+
     def _apply_filter(self):
         words = fold(self.search.text()).split()
         publisher = self.publisher.currentData()
-        wide = self._wide() and bool(words or publisher)        # 何も探していなければ、開いている本棚を出す
+        marks = self.favorite_button.isChecked() or self.rating.currentData() is not None
+        wide = self._wide() and bool(words or publisher or marks)     # 何も探していなければ、開いている本棚を出す
         scope = self._scope() if wide else self.shelves
         owners = {s.key for s in scope if s.publisher == publisher}      # 子棚は、元の作品の出版社でも探せる
         shelves = [s for s in scope if not publisher or s.publisher == publisher or s.child and s.parent_key in owners]
+        if marks:
+            shelves = [s.with_books(hits) for s in shelves for hits in ([b for b in s.books if self._marked(b)],) if hits]
         if words:
             found, shelves, by_tag = shelves, [], self.by_tag.isChecked()
+            memos = self.store.memos if self.search_memo.isChecked() and not by_tag else {}
             for s in found:
                 if not by_tag and all(w in s.search for w in words):
                     shelves.append(s)
                     continue
                 hits = [b for b in s.books if (self._has_tags(b, words) if by_tag else
-                                               all(w in text for text in (s.search_text(b),) for w in words))]
+                                               all(w in text for text in (s.search_text(b) + ' ' + fold(memos.get(b.path, '')),)
+                                                   for w in words))]
                 if hits:
                     shelves.append(s.with_books(hits))
         # 別の本棚の棚が混じるので、引っぱって動かせるのは1つの本棚を見ているときだけ
@@ -528,6 +582,8 @@ class MainWindow(QMainWindow):
         page = self._page()
         if scope:
             text, button = '条件に当てはまる本はありません。', False
+            if marks:
+                text += '\n「♥ お気に入り」や評価の絞り込みを外すと、すべての本が出ます (Esc)。'
         elif self.scanner.running():
             text, button = '本を探しています…', False
         elif page['roots'] or page['works']:
@@ -699,12 +755,21 @@ class MainWindow(QMainWindow):
                             '「設定」→「ビューワー」で変換をやめると、そのまま開きます。' % (book.title, error))
 
     def _book_menu(self, book, pos):
+        picked = self.view.selected_books()
+        if picked:
+            self._many_menu(picked, pos)
+            return
         menu = QMenu(self)
         home = next((s for s in self._scope() if book in s.books), None)
         foreign = home is not None and self._is_foreign(home)
         shelf = home.books if home else [book]
-        if home and home.single:
-            menu.addAction('作品の情報とタグを編集…', lambda: self._edit_details(home, book))
+        if home:
+            menu.addAction('作品の情報とタグを編集…' if home.single else 'メモ・タグ・評価を編集…',
+                           lambda: self._edit_details(home, book))
+        favorite = book.path in self.store.favorites
+        menu.addAction('お気に入りから外す' if favorite else '♥ お気に入りに追加',
+                       lambda: self._set_marks([book], favorite=not favorite))
+        self._rating_menu(menu, [book])
         menu.addAction('開く', lambda: self.open_book(book))
         if foreign:
             self._add_jump(menu, home, book)
@@ -744,6 +809,63 @@ class MainWindow(QMainWindow):
         menu.addAction('この本を表示しない', lambda: self._exclude([book.path], book.title))
         menu.exec(pos)
 
+    def _rating_menu(self, menu, books):
+        sub = menu.addMenu('評価')
+        now = {self.store.ratings.get(b.path, 0) for b in books}
+        for n in (5, 4, 3, 2, 1, 0):
+            action = sub.addAction('★' * n + '☆' * (5 - n) if n else '評価なし',
+                                   lambda n=n: self._set_marks(books, rating=n))
+            action.setCheckable(True)
+            action.setChecked(now == {n})
+
+    def _set_marks(self, books, rating=None, favorite=None):
+        """評価とお気に入りを変える。None の項目は変えない。"""
+        for b in books:
+            if rating is not None:
+                self.store.set_rating(b, rating)
+            if favorite is not None:
+                self.store.set_favorite(b, favorite)
+        if self.favorite_button.isChecked() or self.rating.currentData() is not None:
+            self._apply_filter()        # 絞り込みから外れた本を消す
+        self.view.viewport().update()
+        what = ('お気に入りに追加しました' if favorite else 'お気に入りから外しました') if favorite is not None else \
+            ('評価を ★%d にしました' % rating if rating else '評価を外しました')
+        self.message.setText('%s: %s' % (what, books[0].title if len(books) == 1 else '%d冊' % len(books)))
+
+    def _many_menu(self, books, pos):
+        """何冊か選んで右クリックしたとき。"""
+        menu = QMenu(self)
+        title = menu.addAction('%d冊を選んでいます' % len(books))
+        title.setEnabled(False)
+        menu.addAction('まとめて情報とタグを編集…', lambda: self._edit_many(books))
+        menu.addAction('♥ お気に入りに追加', lambda: self._set_marks(books, favorite=True))
+        menu.addAction('お気に入りから外す', lambda: self._set_marks(books, favorite=False))
+        self._rating_menu(menu, books)
+        menu.addSeparator()
+        menu.addAction('選ぶのをやめる (Esc)', self.view.clear_selection)
+        menu.exec(pos)
+
+    def _edit_many(self, books):
+        from details_dialog import BulkDialog
+        homes = {b.path: s for s in self._scope() for b in s.books}
+        single = [b for b in books if b.path in homes and homes[b.path].single]
+        names = {k: [homes[b.path].info(b)[k] for b in single] for k in ('author', 'circle')} if single else {}
+        dialog = BulkDialog(self, len(books), names, self.store.tag_counts(books), self.store.tag_counts())
+        if dialog.exec():
+            for b in books:
+                tags = self.store.tags.get(b.path, [])
+                self.store.set_tags(b, [t for t in tags if t not in dialog.remove] +
+                                    [t for t in dialog.add if t not in tags])
+            for b in single:
+                auto = auto_details(b)
+                values = {**self.store.details.get(b.path, {}), **dialog.values}
+                self.store.set_details(b, {k: v for k, v in values.items() if v != auto[k] and (v or k != 'title')})
+            if dialog.rating is not None or dialog.favorite_on is not None:
+                self._set_marks(books, dialog.rating, dialog.favorite_on)
+            self._show_page()
+            self.message.setText('%d冊をまとめて編集しました' % len(books))
+        dialog.deleteLater()
+
     def _add_jump(self, menu, shelf, book=None):
         name = next(p['name'] for p in self.settings['pages'] if p['id'] == shelf.page_id)
         menu.addAction('「%s」の本棚で表示' % name.replace('&', '&&'), lambda: self._show_in_page(shelf, book))
@@ -763,6 +885,9 @@ class MainWindow(QMainWindow):
                        lambda: self._toggle_collapse(shelf))
         menu.addAction('すべて最小化する', lambda: self._collapse_all(True))
         menu.addAction('すべて開く', lambda: self._collapse_all(False))
+        shown = next((s for s in self.view.shelves if s.key == shelf.key), None)
+        if shown is not None and shown.books:
+            menu.addAction('この棚の本をすべて選ぶ', lambda: self.view.select_all(shown))
         if shelf.single or shelf.heading:
             menu.addSeparator()
             if not shelf.heading:
@@ -918,12 +1043,18 @@ class MainWindow(QMainWindow):
     def _edit_details(self, shelf, book):
         from details_dialog import DetailsDialog
         auto = auto_details(book)
-        dialog = DetailsDialog(self, book.title, shelf.info(book), auto, self.store.tags.get(book.path, []),
-                               self.store.tag_counts())
+        dialog = DetailsDialog(self, book.title, shelf.info(book) if shelf.single else None, auto,
+                               self.store.tags.get(book.path, []), self.store.tag_counts(),
+                               self.store.ratings.get(book.path, 0), book.path in self.store.favorites,
+                               self.store.memos.get(book.path, ''))
         if dialog.exec():
-            # 作者名とサークル名は空にもできる。作品名を空にしたら自動のものに戻す
-            self.store.set_details(book, {k: v for k, v in dialog.values.items() if v != auto[k] and (v or k != 'title')})
+            if shelf.single:
+                # 作者名とサークル名は空にもできる。作品名を空にしたら自動のものに戻す
+                self.store.set_details(book, {k: v for k, v in dialog.values.items() if v != auto[k] and (v or k != 'title')})
             self.store.set_tags(book, dialog.tags)
+            self.store.set_rating(book, dialog.rating)
+            self.store.set_favorite(book, dialog.favorite_on)
+            self.store.set_memo(book, dialog.memo_text)
             self._show_page()
         dialog.deleteLater()
 

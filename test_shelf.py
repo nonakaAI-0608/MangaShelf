@@ -622,6 +622,33 @@ class Files(unittest.TestCase):
         self.assertNotIn(b.path, store.tags)
         store.close()
 
+    def test_marks_and_memo(self):
+        """評価・お気に入り・メモが残り、場所を変えた本にも付いていく。"""
+        write_zip(self.p('甲', 'a.zip'), {'a.jpg': RED})
+        p = page(self.root)
+        store = L.Store(self.data)
+        (a,) = store.apply_scan(L.scan([p]), [p])
+        store.set_rating(a, 4)
+        store.set_favorite(a, True)
+        store.set_memo(a, '  ここが好き\n2行目 ')
+        store.close()
+        store = L.Store(self.data)
+        self.assertEqual((store.ratings[a.path], store.favorites[a.path], store.memos[a.path]),
+                         (4, True, 'ここが好き\n2行目'))
+        os.rename(self.p('甲', 'a.zip'), self.p('甲', 'b.zip'))
+        (b,) = store.apply_scan(L.scan([p]), [p])
+        self.assertEqual((store.ratings.get(b.path), b.path in store.favorites, store.memos.get(b.path)),
+                         (4, True, 'ここが好き\n2行目'))
+        store.set_rating(b, 0)
+        store.set_favorite(b, False)
+        store.set_memo(b, '  ')
+        self.assertEqual((store.ratings, store.favorites, store.memos), ({}, {}, {}))
+        store.close()
+
+    def test_volume_name(self):
+        self.assertEqual([L.volume_name(x) for x in ('12', '1.5', '3上', '下', '2024年7月号', '番外編')],
+                         ['第12巻', '第1.5巻', '第3巻 上', '下巻', '2024年7月号', '番外編'])
+
     def test_follow_moved_books(self):
         """エクスプローラーで動かした本に、入力した情報が付いていく。"""
         write_zip(self.p('甲', 'A', 'x.zip'), {'a.jpg': RED})

@@ -137,6 +137,14 @@ def parse_volume(title, series=''):
     return (1, 0.0, 0), text.strip(' _-') or title
 
 
+def volume_name(label):
+    """棚板に出す巻名。「12」→「第12巻」、「3上」→「第3巻 上」、「上」→「上巻」。ほかはそのまま。"""
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)([上中下前後]?)', label)
+    if m:
+        return '第%s巻' % m.group(1) + (' ' + m.group(2) if m.group(2) else '')
+    return label + '巻' if label in _PART_NO else label
+
+
 def guess_series(title):
     """フォルダ分けされていない本の作品名を、ファイル名から推測する。"""
     issue = split_issue(title)
@@ -786,6 +794,7 @@ def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide
 
 _COLUMNS = 'path, kind, title, series_key, series_name, kana, mtime, size, state, error, page, folder, '\
            'spine, color, publisher, author'
+NAMED = ('tags', 'moves', 'places', 'ratings', 'favorites', 'memos')     # 本ごとに覚える、利用者が付けた情報
 DB_VERSION = 2       # 表紙の作り方や記録する項目を変えたら増やす。一覧と表紙が作り直される
 
 
@@ -829,11 +838,11 @@ class Store:
         self.db.execute('CREATE TABLE IF NOT EXISTS details (path TEXT PRIMARY KEY, title TEXT, author TEXT, circle TEXT)')
         self.details = {r[0]: {k: v for k, v in zip(DETAILS, r[1:]) if v is not None}
                         for r in self.db.execute('SELECT path, title, author, circle FROM details')}
-        # 付けたタグと、アプリの中で移した先の棚 (どちらも JSON)
-        for table in ('tags', 'moves', 'places'):
+        # 付けたタグ、アプリの中で移した先の棚、評価 (1～5)、お気に入り、メモ (どれも JSON)
+        for table in NAMED:
             self.db.execute('CREATE TABLE IF NOT EXISTS %s (path TEXT PRIMARY KEY, names TEXT)' % table)
-        self.tags, self.moves, self.places = ({p: json.loads(v) for p, v in self.db.execute('SELECT path, names FROM ' + table)}
-                                 for table in ('tags', 'moves', 'places'))
+        for table in NAMED:
+            setattr(self, table, {p: json.loads(v) for p, v in self.db.execute('SELECT path, names FROM ' + table)})
         self.covers = dict(self.db.execute('SELECT path, image FROM covers'))
         self.plain_spines = {r[0] for r in self.db.execute('SELECT path FROM plain_spines')}
         self.db.execute('CREATE TABLE IF NOT EXISTS measures (path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, '
@@ -894,7 +903,7 @@ class Store:
         self._follow_moved(gone, new)
         for b in new:
             if b.kind == 'part':        # 1冊だった書庫を分けたとき、付けたタグと移した先を引き継ぐ
-                for table in ('tags', 'moves', 'places'):
+                for table in NAMED:
                     values = getattr(self, table)
                     if b.file in values and b.path not in values:
                         self._set_names(table, b.path, values[b.file])
@@ -936,7 +945,8 @@ class Store:
 
         def folder(path):
             return os.path.normcase(os.path.basename(os.path.dirname(path)))
-        tables = {'crops': self.crops, 'covers': self.covers, 'details': self.details, 'tags': self.tags}
+        tables = {'crops': self.crops, 'covers': self.covers, 'details': self.details, 'tags': self.tags,
+                  'ratings': self.ratings, 'favorites': self.favorites, 'memos': self.memos}
         if folder(old.file) == folder(new.file):      # 別のフォルダへ入れ直した本は、アプリ内の移動先よりそのフォルダに従う
             tables.update(moves=self.moves, places=self.places)
         with self.lock:
@@ -974,6 +984,16 @@ class Store:
 
     def set_tags(self, book, tags):
         self._set_names('tags', book.path, list(tags) or None)
+
+    def set_rating(self, book, value):
+        """value: 1～5。0 か None なら評価なし。"""
+        self._set_names('ratings', book.path, value or None)
+
+    def set_favorite(self, book, on):
+        self._set_names('favorites', book.path, True if on else None)
+
+    def set_memo(self, book, text):
+        self._set_names('memos', book.path, text.strip() or None)
 
     def set_move(self, book, names):
         """アプリの中での置き場所を決める。names: 移す先の棚の names。None なら実際のフォルダどおり。"""

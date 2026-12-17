@@ -26,6 +26,8 @@ class Settings:
         'viewer': '', 'viewer_args': '"{path}"', 'reuse_neeview': True,
         'novel_pages': True, 'novel_size': 115,                 # 小説を縦書きのページにして NeeView で開く / 文字の大きさ
         'search_all': False,                                    # すべての本棚から検索する
+        'search_memo': False,                                   # 巻ごとのメモも検索する
+        'text_sizes': {},                                       # 見出しと棚板の文字の大きさ (%) {本棚の番号: 値}
         'window': None, 'maximized': False}
 
     def __init__(self, path):
