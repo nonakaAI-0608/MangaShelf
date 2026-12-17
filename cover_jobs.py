@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import traceback
 
 from PySide6.QtCore import QObject, Signal
 
@@ -16,6 +17,46 @@ if getattr(sys, 'frozen', False):
     COMMAND = [sys.executable, '--worker']
 else:
     COMMAND = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'launcher.py'), '--worker']
+
+
+class NovelJobs(QObject):
+    """小説を、裏で1冊ずつ PDF に変換する。"""
+    done = Signal(object, str, str)     # Book, PDF の場所, 失敗した理由 (どちらかは空)
+
+    def __init__(self, folder):
+        super().__init__()
+        self.folder = folder
+        self.lock = threading.Lock()
+        self.waiting = set()            # 変換中と順番待ちの本の path
+        self.closing = False
+        self.threads = []
+
+    def start(self, book, size):
+        if book.path not in self.waiting:
+            self.waiting.add(book.path)
+            self.threads = [t for t in self.threads if t.is_alive()]
+            self.threads.append(threading.Thread(target=self._run, args=(book, size), daemon=True))
+            self.threads[-1].start()
+
+    def _run(self, book, size):
+        import novel        # 小説を開くときだけ読み込み、起動を遅くしない
+        pdf = error = ''
+        with self.lock:
+            if self.closing:
+                return
+            try:
+                pdf = novel.convert(self.folder, book.path, size, lambda: self.closing)
+            except Exception as e:
+                error = str(e) or type(e).__name__
+                if not isinstance(e, novel.NovelError):
+                    traceback.print_exc()
+        if not self.closing:
+            self.done.emit(book, pdf, error)
+
+    def close(self):
+        self.closing = True
+        for t in self.threads:
+            t.join(8)
 
 
 class CoverJobs(QObject):

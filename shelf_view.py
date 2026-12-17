@@ -117,6 +117,7 @@ class ShelfView(QAbstractScrollArea):
         self.lines = 1              # 1作品の最大段数 (ALL_LINES で制限なし)
         self.shelf_lines = {}       # 棚の key -> その棚だけの段数
         self.collapsed = set()      # 最小化した棚の key
+        self.page_names = {}        # 見出しに出す本棚の名前 {本棚の番号: 名前}。いくつもの本棚の棚を並べるときだけ
         self.spines = False         # 背表紙で並べる
         self.double_click = True
         self.speed = 1.5            # スクロールの速さ
@@ -260,7 +261,8 @@ class ShelfView(QAbstractScrollArea):
         width = self.viewport().width()
         limit = self._max_offset(row)
         texts = ('%d棚' % s.heading, '%d冊' % s.total) if s.heading else ('%d冊' % len(s.books), s.publisher, s.author)
-        note, note_w = fit_text('   '.join(filter(None, texts)),
+        page = '' if s.parent else self.page_names.get(s.page_id)
+        note, note_w = fit_text('   '.join(filter(None, ('【%s】' % page if page else '',) + texts)),
                                 13, False, max(260, min(460, int(width * 0.4))))
         left = TITLE_X + self._indent(row)
         room = width - MARGIN - left - note_w - 12 - (200 if limit else 0)
@@ -350,6 +352,15 @@ class ShelfView(QAbstractScrollArea):
         self.relayout(lambda: self.collapsed.difference_update({key, self.shelves[row].parent_key}))
         bar, (top, height) = self.verticalScrollBar(), self.layout_rows[row][:2]
         bar.setValue(max(min(bar.value(), top), top + height - self.viewport().height()))
+
+    def select_book(self, path):
+        """その本を選んだ状態にして、見えるところまで動かす。"""
+        for row, s in enumerate(self.shelves):
+            i = next((i for i, b in enumerate(s.books) if b.path == path), None)
+            if i is not None and self._is_open(row):
+                self.current = row, i
+                self._reveal(row, i)
+                return
 
     def current_book(self):
         if self.current is None:

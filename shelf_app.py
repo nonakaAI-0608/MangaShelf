@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QPushButton, QSizePolicy, QSlider, QStackedWidget, QTabBar, QToolButton,
                                QVBoxLayout, QWidget)
 
-from cover_jobs import CoverJobs, InsideJobs
+from cover_jobs import CoverJobs, InsideJobs, NovelJobs
 from library import (FAILED, GROUPS, PENDING, READY, UNSORTED, Store, auto_details, build_shelves, build_single_shelves,
                      clean_author, clean_publisher, fold, folder_names, is_under, new_page, order_ids, page_bases, rename_shelf,
                      child_key, folder_place, renamed, scan, set_credits, shelf_key, split_tag, top_key, with_headings)
@@ -25,7 +25,7 @@ from shelf_view import ALL_LINES, ShelfView
 from viewer import launch
 
 APP_NAME = '漫画本棚'
-VERSION = '0.9.1'
+VERSION = '0.11.0'
 MAX_LINES = 10      # 段数スライダーの上限。その1つ右が「すべて」
 BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
@@ -144,7 +144,8 @@ class MainWindow(QMainWindow):
         self.settings = Settings(os.path.join(data, 'settings.json'))
         self.store = Store(data)
         self.books = []
-        self.shelves = []
+        self.shelves = []           # 開いている本棚の棚
+        self.all_shelves = None     # すべての本棚の棚。すべてから検索するときに作る
         self.pairs = []
         self.scanned = False        # 起動後に一度でも走査を終えたか
         self.removed = set()        # 走査を待たずに一覧から外した本
@@ -155,6 +156,10 @@ class MainWindow(QMainWindow):
         self.jobs.finished_one.connect(self._cover_done)
         self.inside_jobs = InsideJobs(self.store)
         self.inside_jobs.finished_one.connect(self._inside_done)
+        self.novels = NovelJobs(os.path.join(data, 'novels'))
+        self.novels.done.connect(self._novel_done)
+        self.novel_wanted = None    # 変換が終わったら開く小説の path
+        self.novel_checks = {}      # {(path, 更新日時): 本文が文字の epub か}
         self.split_timer = QTimer(self, singleShot=True, interval=1500)     # 続けて見つかったら、まとめて並べ直す
         self.split_timer.timeout.connect(self.rescan)
         self.scanner = Scanner(self.store)
@@ -192,6 +197,10 @@ class MainWindow(QMainWindow):
         self.search_timer.timeout.connect(self._apply_filter)
         self.search.textChanged.connect(lambda: self.search_timer.start())
         top.addWidget(self.search, 6)
+        self.search_all = QCheckBox('すべての本棚', checked=self.settings['search_all'])
+        self.search_all.setToolTip('開いている本棚だけでなく、すべての本棚から探します')
+        self.search_all.toggled.connect(self._search_all_changed)
+        top.addWidget(self.search_all)
         self.exact_tag = None       # 一覧から選んだタグ。「百合」で「百合姫」まで出ないように、全体が同じものだけを探す
         self.search.textEdited.connect(lambda: setattr(self, 'exact_tag', None))
         self.by_tag = QCheckBox('タグで検索')
@@ -371,33 +380,73 @@ class MainWindow(QMainWindow):
         self.jobs.set_books(pending)
         self._show_page()
 
-    def _show_page(self):
-        page = self._page()
+    def _build_shelves(self, page):
         books = [b for b in self.books if b.page == page['id']]
         credits = self.settings['publishers'], self.settings['authors']
-        self.shelves = (build_single_shelves(books, page, *credits, self.settings['orders'], self.store.details,
-                                             self.store.moves, [names for i, names in self.settings['made'] if i == page['id']],
-                                             self.settings['renames'])
-                        if page['single'] else build_shelves(
-                            books, *credits, self.settings['orders'],
-                            {k: v for k, v in self.settings['children'].items() if k.startswith('%d/' % page['id'])},
-                            self.store.places))
-        self.view.movable = True
-        for widget in (self.by_tag, self.tag_button):
-            widget.setVisible(page['single'])
-        if not page['single']:
-            with QSignalBlocker(self.by_tag):
-                self.by_tag.setChecked(False)
-        self._show_placeholder()
-        self._fill_publishers()
+        if page['single']:
+            return build_single_shelves(books, page, *credits, self.settings['orders'], self.store.details,
+                                        self.store.moves, [names for i, names in self.settings['made'] if i == page['id']],
+                                        self.settings['renames'])
+        return build_shelves(books, *credits, self.settings['orders'],
+                             {k: v for k, v in self.settings['children'].items() if k.startswith('%d/' % page['id'])},
+                             self.store.places)
+
+    def _show_page(self):
+        self.shelves, self.all_shelves = self._build_shelves(self._page()), None
+        self.search_all.setVisible(len(self.settings['pages']) > 1)
+        self._show_scope()
         self._apply_filter()
         self._update_status()
         if self.duplicates:
             self.duplicates.refresh()
 
+    # ---- 検索する範囲 ----
+    def _wide(self):
+        """すべての本棚から探すことになっているか。"""
+        return self.search_all.isChecked() and len(self.settings['pages']) > 1
+
+    def _scope(self):
+        """探す棚。"""
+        if not self._wide():
+            return self.shelves
+        if self.all_shelves is None:
+            self.all_shelves = [s for p in self.settings['pages']
+                                for s in (self.shelves if p is self._page() else self._build_shelves(p))]
+        return self.all_shelves
+
+    def _show_scope(self):
+        """タグと出版社の選択肢を、探す範囲に合わせる。"""
+        tagged = any(p['single'] for p in (self.settings['pages'] if self._wide() else [self._page()]))
+        for widget in (self.by_tag, self.tag_button):
+            widget.setVisible(tagged)
+        if not tagged:
+            with QSignalBlocker(self.by_tag):
+                self.by_tag.setChecked(False)
+        self._show_placeholder()
+        self._fill_publishers()
+
+    def _search_all_changed(self, on):
+        self.settings.update(search_all=on)
+        self._show_scope()
+        self._apply_filter()
+
+    def _is_foreign(self, shelf):
+        return shelf.page_id != self._page()['id']
+
+    def _show_in_page(self, shelf, book=None):
+        """検索で見つけた棚を、その棚のある本棚で表示する。"""
+        index = next(i for i, p in enumerate(self.settings['pages']) if p['id'] == shelf.page_id)
+        self.tabs.setCurrentIndex(index)
+        self.view.reveal_shelf(shelf.key)
+        if book:
+            self.view.select_book(book.path)
+        self.view.setFocus()
+
     def _show_placeholder(self):
+        single = self._page()['single']
         self.search.setPlaceholderText('タグで検索 (Ctrl+F)' if self.by_tag.isChecked() else
-                                       '作品名・作者・サークルで検索 (Ctrl+F)' if self._page()['single'] else
+                                       'すべての本棚から検索 (Ctrl+F)' if self._wide() else
+                                       '作品名・作者・サークルで検索 (Ctrl+F)' if single else
                                        '作品名・巻名・作者で検索 (Ctrl+F)')
 
     def _tag_mode_changed(self):
@@ -407,7 +456,7 @@ class MainWindow(QMainWindow):
 
     def _pick_tag(self):
         from details_dialog import TagPanel
-        panel = TagPanel(self, self.store.tag_counts([b for s in self.shelves for b in s.books]))
+        panel = TagPanel(self, self.store.tag_counts([b for s in self._scope() for b in s.books]))
         corner = self.tag_button.mapToGlobal(self.tag_button.rect().bottomRight())
         panel.move(max(self.mapToGlobal(self.rect().topLeft()).x(), corner.x() - panel.width()), corner.y() + 2)
         if panel.exec():
@@ -433,7 +482,7 @@ class MainWindow(QMainWindow):
 
     def _fill_publishers(self):
         counts, owner = {}, ''
-        for s in self.shelves:
+        for s in self._scope():
             set_credits(s, self.settings['publishers'], self.settings['authors'])
             owner = owner if s.child else s.publisher       # 子棚の作品の出版社
             if s.publisher and not (s.child and s.publisher == owner):
@@ -452,8 +501,10 @@ class MainWindow(QMainWindow):
     def _apply_filter(self):
         words = fold(self.search.text()).split()
         publisher = self.publisher.currentData()
-        owners = {s.key for s in self.shelves if s.publisher == publisher}      # 子棚は、元の作品の出版社でも探せる
-        shelves = [s for s in self.shelves if not publisher or s.publisher == publisher or s.child and s.parent_key in owners]
+        wide = self._wide() and bool(words or publisher)        # 何も探していなければ、開いている本棚を出す
+        scope = self._scope() if wide else self.shelves
+        owners = {s.key for s in scope if s.publisher == publisher}      # 子棚は、元の作品の出版社でも探せる
+        shelves = [s for s in scope if not publisher or s.publisher == publisher or s.child and s.parent_key in owners]
         if words:
             found, shelves, by_tag = shelves, [], self.by_tag.isChecked()
             for s in found:
@@ -464,6 +515,9 @@ class MainWindow(QMainWindow):
                                                all(w in text for text in (s.search_text(b),) for w in words))]
                 if hits:
                     shelves.append(s.with_books(hits))
+        # 別の本棚の棚が混じるので、引っぱって動かせるのは1つの本棚を見ているときだけ
+        self.view.movable = not wide
+        self.view.page_names = {p['id']: p['name'] for p in self.settings['pages']} if wide else {}
         self.view.set_shelves(with_headings(shelves))
         present = {s.group for s in shelves}
         for i, button in enumerate(self.index_buttons):
@@ -472,7 +526,7 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentIndex(0)
             return
         page = self._page()
-        if self.shelves:
+        if scope:
             text, button = '条件に当てはまる本はありません。', False
         elif self.scanner.running():
             text, button = '本を探しています…', False
@@ -492,6 +546,11 @@ class MainWindow(QMainWindow):
         self.failed_button.setText('表紙を読めない本 %d冊' % failed)
         self.failed_button.setVisible(failed > 0)
         if self.scanner.running():
+            return
+        if self.novel_wanted:
+            self.progress.setRange(0, 0)
+            self.progress.show()
+            self.message.setText('小説を縦書きのページに変換しています… 終わると NeeView で開きます (初回だけ数秒)')
             return
         if self.batch_done < self.batch_total:
             self.progress.setRange(0, self.batch_total)
@@ -596,20 +655,59 @@ class MainWindow(QMainWindow):
             if exe and not os.path.exists(exe):
                 raise FileNotFoundError('設定したビューワーがありません: ' + exe)
             # 書庫の中の1巻だけを開けるのは NeeView だけ。ほかのビューワーには書庫ごと渡す
-            whole = book.kind == 'part' and os.path.basename(exe).lower() != 'neeview.exe'
-            launch(exe, self.settings['viewer_args'], book.file if whole else book.path, self.settings['reuse_neeview'])
+            neeview = os.path.basename(exe).lower() == 'neeview.exe'
+            whole = book.kind == 'part' and not neeview
+            path = book.file if whole else book.path
+            self.novel_wanted = None
+            if neeview and self.settings['novel_pages'] and self._is_novel(book):
+                import novel
+                path = novel.cached(self.novels.folder, book.path, self.settings['novel_size'])
+                if path is None:
+                    self.novel_wanted = book.path
+                    self.novels.start(book, self.settings['novel_size'])
+                    self._update_status()
+                    return
+            launch(exe, self.settings['viewer_args'], path, self.settings['reuse_neeview'])
             self.message.setText('開きました: ' + book.title + (
                 '  (1つの書庫に何巻も入っているため、書庫の最初から開きます)' if whole else ''))
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, '本を開けませんでした。「設定」でビューワーを確認してください。\n\n%s' % e)
 
+    def _is_novel(self, book):
+        if book.kind != 'archive' or not book.path.lower().endswith('.epub'):
+            return False
+        key = book.path, os.path.getmtime(book.path)
+        if key not in self.novel_checks:
+            import novel
+            self.novel_checks[key] = novel.is_novel(book.path)
+        return self.novel_checks[key]
+
+    def _novel_done(self, book, pdf, error):
+        self.novels.waiting.discard(book.path)
+        wanted, self.novel_wanted = self.novel_wanted == book.path, None if self.novel_wanted == book.path else self.novel_wanted
+        self._update_status()
+        if not wanted:      # 待つ間に別の本を開いた
+            return
+        if not error:
+            try:
+                launch(self.settings['viewer'], self.settings['viewer_args'], pdf, self.settings['reuse_neeview'])
+                self.message.setText('開きました: ' + book.title)
+                return
+            except OSError as e:
+                error = str(e)
+        QMessageBox.warning(self, APP_NAME, '「%s」を縦書きのページに変換できませんでした。\n%s\n\n'
+                            '「設定」→「ビューワー」で変換をやめると、そのまま開きます。' % (book.title, error))
+
     def _book_menu(self, book, pos):
         menu = QMenu(self)
-        home = next((s for s in self.shelves if book in s.books), None)
+        home = next((s for s in self._scope() if book in s.books), None)
+        foreign = home is not None and self._is_foreign(home)
         shelf = home.books if home else [book]
         if home and home.single:
             menu.addAction('作品の情報とタグを編集…', lambda: self._edit_details(home, book))
         menu.addAction('開く', lambda: self.open_book(book))
+        if foreign:
+            self._add_jump(menu, home, book)
         menu.addAction('エクスプローラーで表示',
                        lambda: subprocess.Popen('explorer /select,"%s"' % book.file))
         menu.addAction('場所をコピー', lambda: QGuiApplication.clipboard().setText(book.file))
@@ -629,6 +727,9 @@ class MainWindow(QMainWindow):
             plain.setChecked(book.path in self.store.plain_spines)
             plain.toggled.connect(lambda on: (self.store.set_plain_spine(book, on), self.view.viewport().update()))
         menu.addAction('表紙を作り直す', lambda: self._retry([book]))
+        if foreign:         # 棚の移動や並び替えは、その本棚を開いてから
+            menu.exec(pos)
+            return
         menu.addSeparator()
         if home:
             menu.addAction('別の棚へ移す…', lambda: self._choose_shelf(home, book))
@@ -643,9 +744,19 @@ class MainWindow(QMainWindow):
         menu.addAction('この本を表示しない', lambda: self._exclude([book.path], book.title))
         menu.exec(pos)
 
+    def _add_jump(self, menu, shelf, book=None):
+        name = next(p['name'] for p in self.settings['pages'] if p['id'] == shelf.page_id)
+        menu.addAction('「%s」の本棚で表示' % name.replace('&', '&&'), lambda: self._show_in_page(shelf, book))
+
     # ---- 棚ごとの操作 ----
     def _shelf_menu(self, shelf, pos):
         menu = QMenu(self)
+        if self._is_foreign(shelf):
+            self._add_jump(menu, shelf)
+            menu.addAction('開く' if shelf.key in self.view.collapsed else '最小化する',
+                           lambda: self._toggle_collapse(shelf))
+            menu.exec(pos)
+            return
         if shelf.heading and not self._page()['single']:
             shelf = self._full(shelf)       # 本がすべて子棚にある作品の見出し
         menu.addAction('開く' if shelf.key in self.view.collapsed else '最小化する',
@@ -1195,6 +1306,7 @@ class MainWindow(QMainWindow):
         self.view.close_loader()
         self.jobs.close()
         self.inside_jobs.close()
+        self.novels.close()
         if self.scanner.running():
             self.scanner.thread.join(3)
         self.store.close()

@@ -16,6 +16,7 @@ from PIL import Image  # noqa: E402
 
 import covers  # noqa: E402
 import library as L  # noqa: E402
+import novel  # noqa: E402
 import viewer  # noqa: E402
 
 
@@ -183,6 +184,42 @@ class Files(unittest.TestCase):
                                        'OEBPS/a.opf': opf, 'OEBPS/img/z z.jpg': os.urandom(5000)})
         with self.assertRaisesRegex(covers.CoverError, 'DRM'):
             self.color(self.p('drm.epub'))
+
+    def test_novel(self):
+        opf = ('<package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="s" href="s.css"/>'
+               '<item id="i" href="i.xhtml"/><item id="t" href="t.xhtml"/></manifest>'
+               '<spine page-progression-direction="rtl"><itemref idref="i"/><itemref idref="t"/></spine></package>')
+        body = ('<html><head><title>消える</title><style>p{}</style></head><body onload="x()"><script>alert("消える")</script>'
+                '<p class="dots big"><ruby>山田<rp>(</rp><rt>やまだ</rt></ruby>&amp;はなこ<span class="tcy">12</span></p><p/>'
+                '<a href="http://example.com/">リンク</a><img src="http://example.com/a.jpg"/>%s</body></html>' % ('本文です。' * 800))
+        files = {'META-INF/container.xml': CONTAINER, 'OEBPS/a.opf': opf, 'OEBPS/t.xhtml': body, 'OEBPS/a.jpg': RED,
+                 'OEBPS/i.xhtml': '<html><body><svg><image xlink:href="a.jpg"/></svg></body></html>',
+                 'OEBPS/s.css': '/* .no{} */ .vrtl .dots{-epub-text-emphasis-style:filled sesame;background:url(http://example.com/)}'
+                                '.hltr .big{font-size:2em} .tcy{-webkit-text-combine:horizontal}'}
+        path, out = self.p('novel.epub'), self.p('out')
+        write_zip(path, files)
+        before = digest(path)
+        self.assertTrue(novel.is_novel(path))
+        os.makedirs(out)
+        with open(novel.build_html(path, out, 115), encoding='utf-8') as f:
+            made = f.read()
+        self.assertNotRegex(made, r'消える|script|example|onload|<rp>|font-size:2em')
+        self.assertIn('<section class="picture"><img src="1.jpg"></section>', made)
+        self.assertIn('<p style="text-emphasis-style:filled sesame"><ruby>山田<rt>やまだ</rt></ruby>&amp;はなこ'
+                      '<span style="text-combine-upright:all">12</span></p><p></p>', made)
+        self.assertIn('writing-mode: vertical-rl', made)
+        self.assertEqual(digest(path), before)
+        self.assertNotEqual(novel.pdf_path(out, path, 115), novel.pdf_path(out, path, 130))
+        self.assertIsNone(novel.cached(out, path, 115))
+        # 漫画、本文が保護された本、壊れた本は変換しない
+        write_zip(self.p('comic.epub'), {**files, 'OEBPS/t.xhtml': '<html><body><img src="a.jpg"/>奥付</body></html>'})
+        write_zip(self.p('drm.epub'), {**files, 'META-INF/encryption.xml': '<e><CipherReference URI="OEBPS/t.xhtml"/></e>'})
+        with open(self.p('bad.epub'), 'wb') as f:
+            f.write(b'PK broken')
+        for name in ('comic.epub', 'drm.epub', 'bad.epub', 'none.epub'):
+            self.assertFalse(novel.is_novel(self.p(name)), name)
+        write_zip(self.p('font.epub'), {**files, 'META-INF/encryption.xml': '<e><CipherReference URI="OEBPS/f.otf"/></e>'})
+        self.assertTrue(novel.is_novel(self.p('font.epub')))
 
     def test_jacket_scan(self):
         self.assertEqual(covers.split_jacket(Image.new('RGB', (700, 1000))), (None, None))

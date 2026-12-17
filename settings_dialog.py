@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 
 from library import new_page
 
+NOVEL_SIZES = [('小さめ', 100), ('標準', 115), ('大きめ', 130), ('特大', 150)]        # 小説の文字の大きさ (0.1pt)
+
 
 class Settings:
     DEFAULTS = {
@@ -22,6 +24,8 @@ class Settings:
         'children': {},                                         # 通常の本棚の子棚 (library.build_shelves を参照)
         'double_click': True, 'scroll_speed': 1.5, 'hide_extracted': True,
         'viewer': '', 'viewer_args': '"{path}"', 'reuse_neeview': True,
+        'novel_pages': True, 'novel_size': 115,                 # 小説を縦書きのページにして NeeView で開く / 文字の大きさ
+        'search_all': False,                                    # すべての本棚から検索する
         'window': None, 'maximized': False}
 
     def __init__(self, path):
@@ -125,7 +129,8 @@ class SettingsDialog(QDialog):
         return {'pages': self.pages, 'hide_extracted': self.hide_extracted.isChecked(),
                 'double_click': self.open_with.currentData(), 'scroll_speed': self.speed.value() / 10,
                 'viewer': self.viewer.text().strip().strip('"'), 'viewer_args': self.args.text(),
-                'reuse_neeview': self.reuse.isChecked()}
+                'reuse_neeview': self.reuse.isChecked(), 'novel_pages': self.novel.isChecked(),
+                'novel_size': self.novel_size.currentData()}
 
     # ---- 本棚 ----
     def _pages_tab(self):
@@ -281,6 +286,19 @@ class SettingsDialog(QDialog):
         form.addRow('', self.reuse)
         form.addRow('', _note('NeeView 45 以降で使えます。うまく開けないときや、NeeView を複数の窓で使うときは'
                               '外してください。'))
+        self.novel = QCheckBox('小説 (本文が文字の epub) は、縦書きのページに変換して NeeView で開く')
+        self.novel.setChecked(settings['novel_pages'])
+        form.addRow('', self.novel)
+        self.novel_size = QComboBox()
+        for name, size in NOVEL_SIZES:
+            self.novel_size.addItem(name, size)
+        self.novel_size.setCurrentIndex(max(0, self.novel_size.findData(settings['novel_size'])))
+        self.novel_size.setEnabled(self.novel.isChecked())
+        self.novel.toggled.connect(self.novel_size.setEnabled)
+        form.addRow('小説の文字の大きさ', self.novel_size)
+        form.addRow('', _note('NeeView は画像だけを表示するため、そのままでは本文が出ません。初めて開くときは数秒かかります。'
+                              '変換には Windows の Microsoft Edge を使い、元の epub は変更しません。'
+                              '文字の大きさを変えると変換し直すので、NeeView が覚えている読みかけの位置は引き継がれません。'))
         return tab
 
     def _browse(self):

@@ -346,6 +346,10 @@ class Series:
         return part
 
     @property
+    def page_id(self):
+        return int(self.key.split('/', 1)[0])
+
+    @property
     def work_key(self):
         """本棚の番号を除いた key。別の本棚へ移しても変わらない。"""
         return self.key.split('/', 1)[-1]
