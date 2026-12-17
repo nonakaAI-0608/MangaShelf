@@ -16,7 +16,7 @@ import zipfile
 from urllib.parse import unquote
 from xml.etree import ElementTree
 
-from library import IMAGE_EXTS, natural_key
+from library import IMAGE_EXTS, inner_volumes, natural_key, real_file
 
 THUMB_BOX = (400, 600)
 MAX_MEMBER = 300 * 1024 * 1024
@@ -29,10 +29,13 @@ class CoverError(Exception):
 # ---- 書庫の読み取り ---------------------------------------------------
 
 class ZipBook:
-    def __init__(self, path):
-        self.zip = zipfile.ZipFile(path)
+    def __init__(self, path, encoding=None):
+        # 名前の文字コードの指定は Python 3.11 から
+        options = {'metadata_encoding': encoding} if encoding and sys.version_info >= (3, 11) else {}
+        self.zip = zipfile.ZipFile(path, **options)
         self.infos = {i.filename: i for i in self.zip.infolist() if not i.is_dir()}
         self.names = list(self.infos)
+        self.sizes = {n: i.file_size for n, i in self.infos.items()}
 
     def read(self, name):
         info = self.infos[name]
@@ -83,9 +86,10 @@ class LibarchiveBook:
         self.path = path
         self.truncated = False      # 最後まで読めなかった (古い rar のソリッド圧縮など)
         self.lib = _libarchive()
-        self.index = {}
-        for i, (_, name, _) in enumerate(self._entries()):
+        self.index, self.sizes = {}, {}
+        for i, (_, name, size) in enumerate(self._entries()):
             self.index.setdefault(name, i)
+            self.sizes.setdefault(name, size)
         self.names = list(self.index)
 
     def _entries(self):
@@ -195,7 +199,61 @@ class TreeBook(FolderBook):
                       for folder, _, names in os.walk(path) for n in names]
 
 
+def open_named(path):
+    """中のフォルダ名を正しく読んで開く。日本語の古い zip は、名前が Shift_JIS で入っている。"""
+    for encoding in ('cp932', None):
+        try:
+            return ZipBook(path, encoding)
+        except UnicodeDecodeError:
+            continue
+        except zipfile.BadZipFile:
+            break
+    return LibarchiveBook(path)
+
+
+class PartBook:
+    """書庫の中の1つのフォルダを1冊とみなす。"""
+
+    def __init__(self, path):
+        file = real_file(path)
+        self.book = open_named(file)
+        self.prefix = path[len(file) + 1:].replace(os.sep, '/') + '/'
+        self.names = [n[len(self.prefix):] for n in self.book.names if n.startswith(self.prefix)]
+        self.truncated = getattr(self.book, 'truncated', False)
+
+    def read(self, name):
+        try:
+            return self.book.read(self.prefix + name)
+        except NotImplementedError:         # 標準 zipfile が知らない圧縮方式
+            if not isinstance(self.book, ZipBook):
+                raise
+            return LibarchiveBook(self.book.zip.filename).read(self.prefix + name)
+
+    def read_many(self, names):
+        if isinstance(self.book, LibarchiveBook):
+            found = self.book.read_many([self.prefix + n for n in names])
+            return {n[len(self.prefix):]: data for n, data in found.items()}
+        return {n: self.read(n) for n in names}
+
+    def total(self):
+        return sum(self.book.sizes[self.prefix + n] for n in self.names)
+
+    def close(self):
+        self.book.close()
+
+
+def look_inside(path):
+    """書庫の中の、1冊ずつに分けるフォルダ。"""
+    book = open_named(path)
+    try:
+        return inner_volumes([n for n in book.names if _is_image(n)])
+    finally:
+        book.close()
+
+
 def open_book(path, kind):
+    if kind == 'part':
+        return PartBook(path)
     if kind == 'folder':
         return FolderBook(path)
     if kind == 'tree':
@@ -528,16 +586,18 @@ def measure(path, kind):
             raise CoverError('画像が入っていません')
         if kind == 'folder':
             total = sum(os.path.getsize(os.path.join(path, n)) for n in book.names)
+        elif kind == 'part':
+            total = book.total()
         else:
             total = os.path.getsize(path)
         if getattr(book, 'truncated', False):
-            count = count_rar4_images(path)
+            count = count_rar4_images(path) if kind != 'part' else None
             if not count:
                 raise CoverError('最後まで読めない形式です')
             return {'pages': count, 'bytes': total}     # 大きさは調べられない
         picks = list(dict.fromkeys(images[len(images) * k // 10] for k in (2, 3, 4, 5, 6, 7, 8)))
         sizes = []
-        loaded = book.read_many(picks) if isinstance(book, LibarchiveBook) else None
+        loaded = book.read_many(picks) if isinstance(book, (LibarchiveBook, PartBook)) else None
         for name in picks:
             try:
                 with Image.open(io.BytesIO(loaded[name] if loaded is not None else book.read(name))) as im:
@@ -562,11 +622,11 @@ _opened = {}        # rar / 7z は目次を読むだけでも時間がかかる�
 def open_pages(path, kind):
     if kind == 'pdf':
         raise CoverError('PDFは比べられません')
-    stamp = os.stat(path).st_mtime
+    stamp = os.stat(real_file(path) if kind == 'part' else path).st_mtime
     if _opened.get(path, (0, None))[0] == stamp:
         return _opened[path][1]
     book = open_book(path, kind)
-    if isinstance(book, LibarchiveBook):
+    if isinstance(book, LibarchiveBook) or isinstance(book, PartBook) and isinstance(book.book, LibarchiveBook):
         _opened[path] = stamp, book
     return book
 
@@ -653,7 +713,7 @@ def find_shift(left, right, samples, shift=0, reach=(2, 5, 12)):
         def signatures(side, indexes):
             todo = [i for i in indexes if 0 <= i < len(names[side]) and i not in known[side]]
             book = books[side]
-            many = book.read_many([names[side][i] for i in todo]) if isinstance(book, LibarchiveBook) and todo else None
+            many = book.read_many([names[side][i] for i in todo]) if isinstance(book, (LibarchiveBook, PartBook)) and todo else None
             for i in todo:
                 try:
                     known[side][i] = page_signature(many[names[side][i]] if many is not None else book.read(names[side][i]))
@@ -692,7 +752,9 @@ def worker_main():
         job = json.loads(line)
         info = {}
         try:
-            if job.get('do') == 'measure':
+            if job.get('do') == 'inside':
+                info = {'volumes': look_inside(job['path'])}
+            elif job.get('do') == 'measure':
                 info = measure(job['path'], job['kind'])
             elif job.get('do') == 'pages':
                 info = list_pages(job['path'], job['kind'])

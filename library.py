@@ -143,6 +143,7 @@ def guess_series(title):
     if issue and issue[0]:
         return issue[0]
     text = unicodedata.normalize('NFKC', title).strip()
+    text = _RANGE.sub('', text).strip() or text     # 「作品 全11巻」
     m = _volume_match(text.lower()) or re.search(_NUM + r'\s*$', text)
     cut = m.start() if m else None
     if cut is None:
@@ -213,6 +214,56 @@ def auto_details(book):
     return {'title': work_title(book.title), 'author': author or book.author, 'circle': circle}
 
 
+# ---- 書庫の中の巻 -----------------------------------------------------
+# 1つの書庫に何巻分も入っているときは、巻ごとに1冊 (kind は 'part') とし、
+# 「作品.zip\\フォルダ\\第01巻」のように続けた path で表す。NeeView はこの形のまま開ける。
+
+def real_file(path):
+    """実際にあるファイルの path。書庫の中の巻なら、その書庫。"""
+    end = path.find(os.sep)
+    while end >= 0:
+        if os.path.splitext(path[:end])[1].lower() in BOOK_EXTS:
+            return path[:end]
+        end = path.find(os.sep, end + 1)
+    return path
+
+
+_STRICT_VOLUME = re.compile(r'\d\s*巻|(?:^|[^a-z])v(?:ol(?:ume)?)?[\s._]*\d', re.I)
+_CHAPTER = re.compile(r'\d\s*[話章]|(?:^|[^a-z])(?:ch(?:apter)?|ep(?:isode)?)[\s._]*\d', re.I)
+
+
+def inner_volumes(images):
+    """書庫の中の画像の名前 ('/' 区切り) から、1冊ずつに分けるフォルダを返す。分けないほうがよければ空。
+
+    章ごとのフォルダや、画集の中の小分けは分けない。
+    """
+    names, base = [n.split('/') for n in images], []
+    while True:
+        inside, loose = {}, 0
+        for n in names:
+            if n[:len(base)] == base:
+                if len(n) == len(base) + 1:
+                    loose += 1
+                else:
+                    inside[n[len(base)]] = inside.get(n[len(base)], 0) + 1
+        if loose >= FOLDER_BOOK_MIN_IMAGES:
+            return []
+        inside = {k: n for k, n in inside.items() if n >= FOLDER_BOOK_MIN_IMAGES}
+        if len(inside) != 1:
+            break
+        base.append(next(iter(inside)))
+    volumes = []
+    for name, count in inside.items():
+        text = unicodedata.normalize('NFKC', name)
+        order = parse_volume(name)[0]
+        # 「作品 01」のような数字だけの名前は、1巻分の厚みがあるときだけ巻とみなす
+        if order[0] == 0 and (_STRICT_VOLUME.search(text) or count >= 50 and not _CHAPTER.search(text)):
+            volumes.append(order)
+    if len(volumes) < 2 or len(set(volumes)) < len(volumes) or len(volumes) * 2 <= len(inside):
+        return []
+    return ['/'.join(base + [k]) for k in sorted(inside, key=natural_key)]
+
+
 # ---- データ -----------------------------------------------------------
 
 class Book:
@@ -236,6 +287,11 @@ class Book:
                 self.mtime, self.size, self.state, self.error, self.page, self.folder, self.spine, self.color,
                 self.publisher, self.author)
 
+    @property
+    def file(self):
+        """実際にあるファイル。書庫の中の巻なら、その書庫。"""
+        return real_file(self.path) if self.kind == 'part' else self.path
+
     def copy_cover(self, other):
         for name in ('state', 'error', 'spine', 'color', 'publisher', 'author'):
             setattr(self, name, getattr(other, name))
@@ -248,7 +304,7 @@ class Book:
 
 class Series:
     __slots__ = ('key', 'name', 'kana', 'group', 'books', 'search', 'publisher', 'author',
-                 'single', 'details', 'parent', 'parent_key', 'places', 'heading', 'total', 'names', 'made')
+                 'single', 'details', 'parent', 'parent_key', 'places', 'heading', 'total', 'names', 'made', 'child')
 
     def __init__(self, key, name, kana):
         self.key, self.name, self.kana = key, name, kana
@@ -258,14 +314,22 @@ class Series:
         self.publisher = self.author = ''
         self.single = False         # 同人誌モードの棚。巻数ではなく題名を出す
         self.details = {}           # 利用者が編集した作品名など (Store.details)
-        self.parent = self.parent_key = ''      # 親棚の名前と key (同人誌モードだけ)
+        self.child = False          # 通常の本棚の作品の中に、利用者が作った子棚
+        self.parent = self.parent_key = ''      # 親棚の名前と key
         self.places = []            # 実際の場所 (同人誌モードだけ)
-        self.names = []             # 親棚と子棚の (頭文字, 名前)。本を移す先として使う (同人誌モードだけ)
+        self.names = []             # 親棚と子棚の (頭文字, 名前)。本を移す先として使う。通常の本棚では (key か番号, 名前)
         self.made = False           # 利用者が作った棚。本がなくても残る
         self.total = 0              # 親棚の見出しに出す冊数
         self.heading = 0            # 親棚の見出しなら、中の棚の数。見出しは本を持たない
 
+    @property
+    def titled(self):
+        """巻数ではなく題名を出す棚か。"""
+        return self.single or self.child
+
     def label(self, book):
+        if self.child:
+            return auto_details(book)['title']
         return self.info(book)['title'] if self.single else book.label
 
     def info(self, book):
@@ -301,25 +365,6 @@ def set_credits(shelf, publishers, authors):
     shelf.search = fold(' '.join((shelf.parent, shelf.name, shelf.publisher, shelf.author)))
 
 
-def build_shelves(books, publishers={}, authors={}):
-    """publishers, authors: {作品の work_key: 利用者が入力した出版社・作者}"""
-    shelves = {}
-    for b in books:
-        s = shelves.get(b.series_key)
-        if s is None:
-            s = shelves[b.series_key] = Series(b.series_key, b.series_name, b.kana)
-        s.books.append(b)
-    for s in shelves.values():
-        s.books.sort(key=lambda b: (b.order, natural_key(b.title), b.path))
-        set_credits(s, publishers, authors)
-    return sorted(shelves.values(), key=Series.sort_key)
-
-
-# ---- 同人誌モードの棚 -------------------------------------------------
-
-UNSORTED = '分類なし'
-
-
 def in_order(items, saved, name):
     """利用者が並べた順にする。並べた後に増えたものは、元の順のまま最後に置く。"""
     rank = {n: i for i, n in enumerate(saved or ())}
@@ -336,6 +381,83 @@ def order_ids(books):
     return [n if names.count(n) == 1 else os.path.normcase(b.path) for n, b in zip(names, books)]
 
 
+def by_title(books, saved):
+    """題名の順か、利用者が並べた順 (order_ids)。"""
+    rank = {n: i for i, n in enumerate(saved or ())}
+    books = sorted(books, key=lambda b: (natural_key(b.title), b.path))
+    return sorted(books, key=lambda b: rank.get(os.path.normcase(b.path), rank.get(book_name(b), len(rank))))
+
+
+def is_under(path, folder):
+    return os.path.normcase(path).startswith(os.path.normcase(folder).rstrip(os.sep) + os.sep)
+
+
+# ---- 通常の棚 ---------------------------------------------------------
+
+def child_key(key, child_id):
+    return key + '//' + child_id if child_id else key
+
+
+def folder_place(book, children):
+    """フォルダから決まる場所 [作品の key, 子棚の番号]。子棚でなければ番号は空。"""
+    inside = [(len(f), c['id']) for c in children.get(book.series_key, {}).get('shelves', ())
+              for f in c['folders'] if is_under(book.path, f)]
+    return [book.series_key, max(inside)[1] if inside else '']
+
+
+def build_shelves(books, publishers={}, authors={}, orders={}, children={}, places={}):
+    """作品ごとの棚。利用者が作った子棚は、その作品のすぐ後に並ぶ。
+
+    publishers, authors: {作品の work_key: 利用者が入力した出版社・作者}
+    children: {作品の key: {'name', 'kana', 'shelves': [{'id', 'name', 'folders': [中の本を入れるフォルダ]}]}}
+    places: {本の path: アプリの中で移した先 [作品の key, 子棚の番号]}
+    """
+    works = {k: (w['name'], w['kana']) for k, w in children.items()}
+    works.update((b.series_key, (b.series_name, b.kana)) for b in books)
+    shelves = {}
+    for key, (name, kana) in works.items():
+        main = Series(key, name, kana)
+        main.names = [(key, name)]
+        shelves[key] = {'': main}
+        for c in children.get(key, {}).get('shelves', ()):
+            s = shelves[key][c['id']] = Series(child_key(key, c['id']), c['name'], '')
+            s.child, s.group, s.parent, s.parent_key = True, main.group, name, key
+            s.names = main.names + [(c['id'], c['name'])]
+    for b in books:
+        key, child_id = places.get(b.path, ('', ''))
+        if child_id not in shelves.get(key, ()):        # 移した先の棚がもうない
+            key, child_id = folder_place(b, children)
+        shelves[key][child_id].books.append(b)
+    result = []
+    for family in sorted(shelves.values(), key=lambda f: f[''].sort_key()):
+        main, *inside = family.values()
+        if not any(s.books for s in family.values()):
+            continue
+        main.books.sort(key=lambda b: (b.order, natural_key(b.title), b.path))
+        for s in inside:
+            s.books = by_title(s.books, orders.get(s.key))
+        result += [main] + in_order(inside, orders.get(main.key), lambda s: s.key)
+    for s in result:
+        set_credits(s, publishers, authors)
+    return result
+
+
+def whole_works(shelves):
+    """子棚の本を、元の作品の棚に合わせる。作品全体を1つとして調べるときに使う。"""
+    result = []
+    for s in shelves:
+        if s.child:
+            result[-1].books += s.books
+        else:
+            result.append(s.with_books(list(s.books)))
+    return result
+
+
+# ---- 同人誌モードの棚 -------------------------------------------------
+
+UNSORTED = '分類なし'
+
+
 def page_bases(page):
     """[(登録した場所, 作品フォルダが並んでいる場所)]"""
     bases = []
@@ -348,12 +470,13 @@ def page_bases(page):
 
 def folder_names(book, bases):
     """実際のフォルダから決まる棚。([親棚と子棚の (頭文字, 名前)], 棚の実際の場所)"""
-    norm = os.path.normcase(book.path)
-    base = next((to for at, to in bases if norm == at or norm.startswith(at + os.sep)), os.path.dirname(book.path))
+    path = book.file
+    norm = os.path.normcase(path)
+    base = next((to for at, to in bases if norm == at or norm.startswith(at + os.sep)), os.path.dirname(path))
     base = base.rstrip(os.sep)
-    folders = book.path[len(base) + 1:].split(os.sep)[:-1][:2]
+    folders = path[len(base) + 1:].split(os.sep)[:-1][:2]
     # 親棚のすぐ下の本は、フォルダを場所にすると子棚まで巻き込むので、本そのものを場所にする
-    place = os.path.join(base + os.sep, *folders) if len(folders) > 1 else book.path
+    place = os.path.join(base + os.sep, *folders) if len(folders) > 1 else path
     return [split_folder_name(f)[:2] for f in folders], place
 
 
@@ -364,16 +487,52 @@ def shelf_key(page_id, names):
     return parent_key + '//' + (ids[1] if len(ids) > 1 else ''), parent_key
 
 
-def is_under(path, folder):
-    return os.path.normcase(path).startswith(os.path.normcase(folder).rstrip(os.sep) + os.sep)
+def renamed(page_id, names, renames):
+    """フォルダから決まる names を、利用者が付けた棚の名前に置き換える。
+
+    renames: {フォルダの名前から作った棚の key: [頭文字, 名前]}。フォルダごとに覚えるので、後から増えた本にも効く。
+    """
+    key, parent_key = shelf_key(page_id, names)
+    return [renames.get(k, n) for k, n in zip((parent_key, key), names)]
 
 
-def build_single_shelves(books, page, publishers={}, authors={}, orders={}, details={}, moves={}, made=()):
+def rename_shelf(books, page, old, new, moves, renames, made):
+    """棚の名前を変えた後の (renames, {動かす本: names}, made)。old, new: 変える前と後の names"""
+    page_id, bases, depth = page['id'], page_bases(page), len(old)
+
+    def same(names):
+        return len(names) >= depth and shelf_key(page_id, names[:depth]) == shelf_key(page_id, old)
+    new = [list(n) for n in new]
+    renames, change = dict(renames), {}
+    reals = [folder_names(b, bases)[0] for b in books]
+    # 名前を変えながら比べると、同じフォルダの2冊目から一致しなくなるので、先に調べておく
+    for real in [r for r in reals if same(renamed(page_id, r, renames))]:
+        key = shelf_key(page_id, real[:depth])[0 if depth > 1 else 1]
+        if list(real[depth - 1]) == new[-1]:
+            renames.pop(key, None)
+        else:
+            renames[key] = new[-1]
+    for b, real in zip(books, reals):
+        if b.path in moves and same(moves[b.path]):
+            names = new + [list(n) for n in moves[b.path][depth:]]
+            stay = shelf_key(page_id, names) == shelf_key(page_id, renamed(page_id, real, renames))
+            change[b] = None if stay else names
+    result = []
+    for i, names in made:
+        entry = [i, new + names[depth:] if i == page_id and same(names) else names]
+        if entry not in result:
+            result.append(entry)
+    return renames, change, result
+
+
+def build_single_shelves(books, page, publishers={}, authors={}, orders={}, details={}, moves={}, made=(),
+                         renames={}):
     """登録フォルダの中を「作品名\\作者名など\\本」とみなし、作品名を親棚、その中のフォルダを子棚にする。
 
     orders: 手動の並び。{子棚の key: [本の名前], 親棚の key: [子棚の key], top_key(page): [親棚の key]}
     details: {本の path: 編集した作品名など}
     moves: {本の path: アプリの中で移した先の names} / made: [利用者が作った棚の names]
+    renames: 利用者が変えた棚の名前 (renamed を参照)
     返すのは子棚だけで、同じ親の棚は続けて並ぶ。見出しは with_headings で足す。
     """
     bases = page_bases(page)
@@ -393,6 +552,7 @@ def build_single_shelves(books, page, publishers={}, authors={}, orders={}, deta
 
     for b in books:
         names, place = folder_names(b, bases)
+        names = renamed(page['id'], names, renames)
         if b.path in moves:
             if place != b.path:
                 left.add(place)
@@ -419,9 +579,7 @@ def build_single_shelves(books, page, publishers={}, authors={}, orders={}, deta
                 s.parent = top.name
                 if s.key.endswith('//'):
                     s.name = UNSORTED
-            s.books.sort(key=lambda b: (natural_key(b.title), b.path))
-            rank = {n: i for i, n in enumerate(orders.get(s.key, ()))}
-            s.books.sort(key=lambda b: rank.get(os.path.normcase(b.path), rank.get(book_name(b), len(rank))))
+            s.books = by_title(s.books, orders.get(s.key))
             set_credits(s, publishers, authors)
             result.append(s)
     return result
@@ -432,10 +590,16 @@ def top_key(page_id):
 
 
 def with_headings(shelves):
-    """親棚のある棚の前に、親棚の見出しを入れる。"""
-    result, heading = [], None
+    """親棚のある棚の前に、親棚の見出しを入れる。通常の本棚では、作品の棚に本が出ていないときだけ。"""
+    result, heading, main = [], None, None
+    with_children = {s.parent_key for s in shelves if s.child}
     for s in shelves:
-        if s.parent:
+        if not s.parent:
+            main = s.key
+            if not s.books and main in with_children:       # 本をすべて子棚へ移した作品
+                main = None
+                continue
+        elif not s.child or s.parent_key != main:
             if heading is None or heading.key != s.parent_key:
                 heading = Series(s.parent_key, s.parent, '')
                 heading.group, heading.parent_key, heading.names = s.group, s.parent_key, s.names[:1]
@@ -473,18 +637,20 @@ def _is_link(entry):
     return entry.is_symlink() or (hasattr(entry, 'is_junction') and entry.is_junction())
 
 
-def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide_extracted=True, known={}):
+def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide_extracted=True, known={}, insides={}):
     """各本棚のフォルダをたどって本を集める。読み取りだけで、何も書き込まない。
 
     hide_extracted: 「第01巻.zip」と、それを展開した「第01巻」フォルダが並んでいたら書庫を隠す。
     known: {画像フォルダの本の path: 前回の更新日時}。変わっていなければ中を読まずに済ませる。
+    insides: {書庫の path: (更新日時, 容量, [中の巻のフォルダ])} (Store.insides)。巻ごとに分けて並べる。
     ある本棚に登録した場所は、それを含む別の本棚には出さない。
     """
     result = ScanResult()
     seen = set()
     found = [0]                 # 二重に数えた分も含めて、見つけた本の数
 
-    def add(page, path, kind, title, series, st):
+    def add(page, path, kind, title, series, st, work=None):
+        """work: 作品名を推測する元の名前。なければ title"""
         found[0] += 1
         norm = os.path.normcase(path)
         if norm in seen:
@@ -492,7 +658,9 @@ def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide
         seen.add(norm)
         tag, clean = split_tag(title)
         if series is None:      # 登録フォルダ直下に置かれた本
-            name = guess_series(clean)
+            if work:
+                tag, work = split_tag(work)
+            name = guess_series(work or clean)
             kana, key = tag, 'name:' + fold(tag + '|' + name)
         else:
             kana, name, _ = split_folder_name(os.path.basename(series) or series)
@@ -501,12 +669,21 @@ def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide
         result.books.append(Book(path, kind, clean, '%s/%s' % (page, key), name, kana, int(st.st_mtime),
                                  0 if kind == 'folder' else st.st_size, page=page, folder=series or ''))
 
-    def add_file(page, path, series):
+    def add_file(page, path, series, skip=(), only=None):
+        """only: 書庫の中の巻のうち、並べる1つ"""
         stem, ext = os.path.splitext(os.path.basename(path))
         try:
-            add(page, path, 'pdf' if ext.lower() == '.pdf' else 'archive', stem, series, os.stat(path))
+            st = os.stat(path)
         except OSError:
-            pass
+            return
+        mtime, size, inner = insides.get(os.path.normcase(path), (0, 0, ()))
+        if not inner or (mtime, size) != (int(st.st_mtime), st.st_size):
+            add(page, path, 'pdf' if ext.lower() == '.pdf' else 'archive', stem, series, st)
+            return
+        for name in inner:
+            part = os.path.join(path, name.replace('/', os.sep))
+            if os.path.normcase(part) not in skip and (only is None or os.path.normcase(part) == only):
+                add(page, part, 'part', part.rsplit(os.sep, 1)[1], series, st, stem)
 
     def add_folder(page, folder, root, series):
         parent = series or os.path.dirname(folder)
@@ -582,7 +759,7 @@ def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide
                     except OSError:
                         pass
                 continue
-            add_file(page, e.path, series)
+            add_file(page, e.path, series, skip)
 
     for p in pages:
         skip = {_norm(x) for x in p['excludes']}
@@ -591,7 +768,9 @@ def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide
                 skip |= {_norm(x) for x in other['roots'] + other['works']}
         for work in map(os.path.normpath, p['works']):
             if os.path.isfile(work):
-                add_file(p['id'], work, None)
+                add_file(p['id'], work, None, skip)
+            elif os.path.isfile(real_file(work)):       # 書庫の中の1巻だけを移したもの
+                add_file(p['id'], real_file(work), None, skip, os.path.normcase(work))
             else:
                 walk(work, os.path.dirname(work), None, p['id'], skip)
         for root in map(os.path.normpath, p['roots']):
@@ -647,16 +826,19 @@ class Store:
         self.details = {r[0]: {k: v for k, v in zip(DETAILS, r[1:]) if v is not None}
                         for r in self.db.execute('SELECT path, title, author, circle FROM details')}
         # 付けたタグと、アプリの中で移した先の棚 (どちらも JSON)
-        for table in ('tags', 'moves'):
+        for table in ('tags', 'moves', 'places'):
             self.db.execute('CREATE TABLE IF NOT EXISTS %s (path TEXT PRIMARY KEY, names TEXT)' % table)
-        self.tags, self.moves = ({p: json.loads(v) for p, v in self.db.execute('SELECT path, names FROM ' + table)}
-                                 for table in ('tags', 'moves'))
+        self.tags, self.moves, self.places = ({p: json.loads(v) for p, v in self.db.execute('SELECT path, names FROM ' + table)}
+                                 for table in ('tags', 'moves', 'places'))
         self.covers = dict(self.db.execute('SELECT path, image FROM covers'))
         self.plain_spines = {r[0] for r in self.db.execute('SELECT path FROM plain_spines')}
         self.db.execute('CREATE TABLE IF NOT EXISTS measures (path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, '
                         'pages INTEGER, width INTEGER, height INTEGER, bytes INTEGER, error TEXT)')
         self.measures = {r[0]: r[1:] for r in self.db.execute('SELECT * FROM measures')}
         self.crops = dict(self.db.execute('SELECT path, position FROM crops'))
+        # 書庫の中の巻。調べた書庫はすべて記録し、分けないものは空にする
+        self.db.execute('CREATE TABLE IF NOT EXISTS insides (path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, names TEXT)')
+        self.insides = {r[0]: (r[1], r[2], json.loads(r[3])) for r in self.db.execute('SELECT * FROM insides')}
 
     def close(self):
         with self.lock:
@@ -706,6 +888,12 @@ class Store:
             else:
                 gone.append(b)
         self._follow_moved(gone, new)
+        for b in new:
+            if b.kind == 'part':        # 1冊だった書庫を分けたとき、付けたタグと移した先を引き継ぐ
+                for table in ('tags', 'moves', 'places'):
+                    values = getattr(self, table)
+                    if b.file in values and b.path not in values:
+                        self._set_names(table, b.path, values[b.file])
         with self.lock:
             self.db.execute('BEGIN')
             try:
@@ -727,8 +915,8 @@ class Store:
 
     def _follow_moved(self, gone, new):
         """エクスプローラーなどで場所が変わった本を見つけ、入力した情報を引き継ぐ。"""
-        def mark(b):    # 画像フォルダは容量が分からないので、名前も見る
-            return (b.kind, b.mtime, b.size, book_name(b) if b.kind == 'folder' else '')
+        def mark(b):    # 画像フォルダと書庫の中の巻は、容量では見分けられないので名前も見る
+            return (b.kind, b.mtime, b.size, book_name(b) if b.kind in ('folder', 'part') else '')
         before, after = {}, {}
         for found, books in ((before, gone), (after, new)):
             for b in books:
@@ -736,7 +924,7 @@ class Store:
         for key, books in after.items():
             olds = before.get(key, [])
             # 見分けのつかない本が複数あるときは、取り違えないように何もしない
-            if len(books) == len(olds) == 1 and not os.path.exists(olds[0].path):
+            if len(books) == len(olds) == 1 and not os.path.exists(olds[0].file):
                 self._carry(olds[0], books[0])
 
     def _carry(self, old, new):
@@ -745,8 +933,8 @@ class Store:
         def folder(path):
             return os.path.normcase(os.path.basename(os.path.dirname(path)))
         tables = {'crops': self.crops, 'covers': self.covers, 'details': self.details, 'tags': self.tags}
-        if folder(src) == folder(dst):      # 別のフォルダへ入れ直した本は、アプリ内の移動先よりそのフォルダに従う
-            tables['moves'] = self.moves
+        if folder(old.file) == folder(new.file):      # 別のフォルダへ入れ直した本は、アプリ内の移動先よりそのフォルダに従う
+            tables.update(moves=self.moves, places=self.places)
         with self.lock:
             for table, values in tables.items():
                 if src in values and dst not in values:
@@ -768,12 +956,28 @@ class Store:
                 self.db.execute('INSERT OR REPLACE INTO %s VALUES (?,?)' % table,
                                 (path, json.dumps(names, ensure_ascii=False)))
 
+    def needs_look(self, book):
+        """中に何巻も入っていないか、まだ調べていない書庫か。"""
+        return book.kind == 'archive' and not book.path.lower().endswith('.epub') and \
+            self.insides.get(os.path.normcase(book.path), ())[:2] != (book.mtime, book.size)
+
+    def set_inside(self, book, names):
+        key, row = os.path.normcase(book.path), (book.mtime, book.size, list(names))
+        with self.lock:
+            self.insides[key] = row
+            self.db.execute('INSERT OR REPLACE INTO insides VALUES (?,?,?,?)',
+                            (key, *row[:2], json.dumps(row[2], ensure_ascii=False)))
+
     def set_tags(self, book, tags):
         self._set_names('tags', book.path, list(tags) or None)
 
     def set_move(self, book, names):
         """アプリの中での置き場所を決める。names: 移す先の棚の names。None なら実際のフォルダどおり。"""
         self._set_names('moves', book.path, None if names is None else [list(n) for n in names])
+
+    def set_place(self, path, place):
+        """通常の本棚での置き場所 [作品の key, 子棚の番号]。None ならフォルダどおり。"""
+        self._set_names('places', path, place)
 
     def tag_counts(self, books=None):
         """{タグ: 付いている本の数}。名前の順。books を省くと全部の本。"""

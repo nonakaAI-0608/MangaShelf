@@ -10,8 +10,8 @@ from settings_dialog import ask_text
 class MoveDialog(QDialog):
     """exec() が真なら、names に移す先の棚 [(頭文字, 名前), ...] が入る。created は新しく作る棚か。"""
 
-    def __init__(self, parent, title, shelves, here):
-        """shelves: 本棚の棚すべて (子棚だけの一覧) / here: 今ある棚の names"""
+    def __init__(self, parent, title, shelves, here, new_parent=True):
+        """shelves: 本棚の棚すべて (子棚だけの一覧) / here: 今ある棚の names / new_parent: 親棚も作れるか"""
         super().__init__(parent)
         self.setWindowTitle('別の棚へ移す')
         self.resize(520, 600)
@@ -34,7 +34,7 @@ class MoveDialog(QDialog):
                 if len(s.names) > 1:
                     self._item(parents[s.parent_key], '%s  (%d冊)' % (s.name, len(s.books)), s.names)
             else:
-                self._item(self.tree, '%s  (%d冊)' % (s.name, len(s.books)), s.names)
+                parents[s.key] = self._item(self.tree, '%s  (%d冊)' % (s.name, len(s.books)), s.names)
         self.tree.expandAll()
         self.tree.currentItemChanged.connect(self._update)
         self.tree.itemDoubleClicked.connect(lambda: self.ok.isEnabled() and self._choose())
@@ -43,9 +43,10 @@ class MoveDialog(QDialog):
         self.new_child = QPushButton('この中に子棚を作る…', autoDefault=False)
         self.new_child.clicked.connect(lambda: self._create(self._selected()[:1], '子棚'))
         row.addWidget(self.new_child)
-        new_parent = QPushButton('親棚を作る…', autoDefault=False)
-        new_parent.clicked.connect(lambda: self._create([], '親棚'))
-        row.addWidget(new_parent)
+        if new_parent:
+            button = QPushButton('親棚を作る…', autoDefault=False)
+            button.clicked.connect(lambda: self._create([], '親棚'))
+            row.addWidget(button)
         row.addStretch()
         self.ok = QPushButton('ここへ移す', default=True)
         self.ok.clicked.connect(self._choose)
@@ -98,5 +99,7 @@ def ask_shelf_name(parent, kind, above, now=''):
     """新しい棚の names。above: 子棚なら親棚の names。やめたら None。"""
     note = '「%s」の中の子棚の名前' % above[0][1] if above else \
         '親棚の名前 (「[あ]作品名」のように書くと、五十音順の位置を決められます)'
+    if now:
+        note += '\nこのアプリでの表示だけを変えます。フォルダの名前は変わりません。'
     name = ask_text(parent, kind + 'の名前', note, now)
     return [*above, split_tag(name)] if name else None

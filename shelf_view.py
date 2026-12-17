@@ -514,8 +514,11 @@ class ShelfView(QAbstractScrollArea):
         if pixmap is not None:
             p.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
         else:
-            self._paint_placeholder(p, rect, book, self.shelves[row].label(book) if self.shelves[row].single else book.title)
+            self._paint_placeholder(p, rect, book, self._book_title(row, book))
         self._paint_marks(p, row, i, book, cell, rect, 12)
+
+    def _book_title(self, row, book):
+        return self.shelves[row].label(book) if self.shelves[row].titled else book.title
 
     def _paint_marks(self, p, row, i, book, cell, rect, size):
         """選択の枠と、棚板の巻数。"""
@@ -523,7 +526,7 @@ class ShelfView(QAbstractScrollArea):
             p.setPen(QPen(ACCENT, 2))
             p.setBrush(Qt.NoBrush)
             p.drawRect(rect.adjusted(-1, -1, 1, 1))
-        if self.shelves[row].single:
+        if self.shelves[row].titled:
             if not self.spines:     # 背表紙では背に題名があるので、棚板には書かない
                 self._paint_title(p, QRectF(cell.x() - 4, cell.bottom(), cell.width() + 8, BOARD),
                                   self.shelves[row].label(book))
@@ -574,7 +577,7 @@ class ShelfView(QAbstractScrollArea):
             color = QColor(book.color) if book.color else base_color(book)
             p.fillRect(rect, color)
             s = self.shelves[row]
-            self._paint_vertical(p, rect, *((s.label(book), '') if s.single else (s.name, book.label)), color)
+            self._paint_vertical(p, rect, *((s.label(book), '') if s.titled else (s.name, book.label)), color)
         shade = QLinearGradient(rect.left(), 0, rect.right(), 0)    # 背の丸み
         for at, value in ((0, QColor(0, 0, 0, 95)), (0.2, QColor(255, 255, 255, 35)), (0.6, QColor(0, 0, 0, 0)),
                           (1, QColor(0, 0, 0, 85))):
@@ -633,7 +636,10 @@ class ShelfView(QAbstractScrollArea):
             if place is None:       # 見出しの上。棚の中の位置は決めない
                 p.setPen(QPen(ACCENT, 2))
                 p.setBrush(QColor(255, 180, 84, 45))
-                p.drawRoundedRect(QRectF(4, self._top(row) + 2, self.viewport().width() - 8, HEADER - 4), 5, 5)
+                # 巻数順の棚は、棚のどこに落としても同じなので、棚全体を囲む
+                whole = self._is_open(row) and not self.shelves[row].titled
+                height = self.layout_rows[row][1] - GAP if whole else HEADER
+                p.drawRoundedRect(QRectF(4, self._top(row) + 2, self.viewport().width() - 8, height - 4), 5, 5)
             else:
                 line, col = place
                 x = MARGIN + col * self.step - self._offset(row) - self.spacing / 2
@@ -657,9 +663,9 @@ class ShelfView(QAbstractScrollArea):
         elif self.spines:
             color = QColor(book.color) if book.color else base_color(book)
             p.fillRect(rect, color)
-            self._paint_vertical(p, rect, self.shelves[row].label(book), '', color)
+            self._paint_vertical(p, rect, self._book_title(row, book), '', color)
         else:
-            self._paint_placeholder(p, rect, book, self.shelves[row].label(book))
+            self._paint_placeholder(p, rect, book, self._book_title(row, book))
         p.setPen(QPen(ACCENT, 2))
         p.setBrush(Qt.NoBrush)
         p.drawRect(rect)
@@ -724,8 +730,10 @@ class ShelfView(QAbstractScrollArea):
         row = self._row_at(pos.y()) if self.viewport().rect().contains(pos.toPoint()) else None
         if row is None:
             return None
+        if not self.shelves[row].titled and row == self.drag['home'][0]:
+            return None             # 巻数順の棚の中では並び替えない
         y = pos.y() - self._top(row) - HEADER
-        if y < 0 or not self._is_open(row):
+        if y < 0 or not self._is_open(row) or not self.shelves[row].titled:
             return row, None
         _, _, lines, per_line = self.layout_rows[row]
         line = max(0, min(int(y // self.line_h), lines - 1))

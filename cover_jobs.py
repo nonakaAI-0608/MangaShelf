@@ -143,6 +143,16 @@ class CoverJobs(QObject):
             self.finished_one.emit(book)
 
 
+class InsideJobs(CoverJobs):
+    """書庫の中に何巻も入っていないかを調べる。一度調べた書庫は、変わるまで調べ直さない。"""
+
+    def _job(self, book):
+        return {'do': 'inside', 'path': book.path}
+
+    def _finish(self, book, reply):
+        self.store.set_inside(book, reply.get('volumes', []))
+
+
 class MeasureJobs(CoverJobs):
     """重複の比較用に、画像の大きさ・枚数・容量を調べる。"""
 

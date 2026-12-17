@@ -18,6 +18,8 @@ class Settings:
         'cover_width': 130, 'lines': 1, 'spines': False,        # 表紙の幅 / 1作品の段数 (0 はすべて) / 背表紙表示
         'shelf_lines': {}, 'collapsed': [], 'publishers': {}, 'authors': {},   # 棚ごとの段数 / 最小化 / 入力した出版社・作者
         'not_duplicates': [], 'orders': {}, 'made': [],         # 重複ではない組 / 手動の並び / 作った棚 [本棚の番号, names]
+        'renames': {},                                          # 変えた棚の名前 {フォルダの名前による棚の key: [頭文字, 名前]}
+        'children': {},                                         # 通常の本棚の子棚 (library.build_shelves を参照)
         'double_click': True, 'scroll_speed': 1.5, 'hide_extracted': True,
         'viewer': '', 'viewer_args': '"{path}"', 'reuse_neeview': True,
         'window': None, 'maximized': False}

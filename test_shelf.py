@@ -423,6 +423,150 @@ class Files(unittest.TestCase):
         self.assertEqual(show()['甲', 'A'].books, [one, two])
         store.close()
 
+    def test_inner_volumes(self):
+        def look(**folders):
+            return L.inner_volumes([('%s/%03d.jpg' % (f, i)).lstrip('/') for f, n in folders.items() for i in range(n)])
+        self.assertEqual(look(**{'作品 全2巻/作品 第2巻': 9, '作品 全2巻/作品 第1巻': 9, '作品 全2巻/外伝': 5}),
+                         ['作品 全2巻/' + x for x in ('作品 第1巻', '作品 第2巻', '外伝')])
+        self.assertEqual(look(**{'v01/a': 9, 'v01/b': 9, 'v02': 9, 'おまけ': 1}), ['v01', 'v02'])
+        self.assertEqual(look(**{'作品 01': 60, '作品 02': 60}), ['作品 01', '作品 02'])
+        for folders in ({'画集/絵 1': 12, '画集/絵 2': 12}, {'第1話': 60, '第2話': 60}, {'ch 1': 60, 'ch 2': 60}, {'作品/第01巻': 90},
+                        {'第1巻 第1話': 20, '第1巻 第2話': 20}, {'': 50, '第1巻': 9, '第2巻': 9}, {'甲': 9, '乙': 9, '第1巻': 9, '第2巻': 9}):
+            self.assertEqual(look(**folders), [], folders)
+        self.assertEqual(L.guess_series('作品 全11巻'), '作品')
+        self.assertEqual(L.real_file('D:\\a\\作品.zip\\中\\第01巻'), 'D:\\a\\作品.zip')
+
+    def test_many_volumes_in_one_file(self):
+        path, colors = self.p('[作者] 作品 全3巻.zip'), {1: RED, 2: BLUE, 3: RED}
+        with zipfile.ZipFile(path, 'w') as z:
+            for v, color in colors.items():
+                for i in range(v + 2):
+                    z.writestr('作品 全3巻/作品 第%d巻/%d.jpg' % (v, i), color)
+        self.assertEqual(covers.look_inside(path), ['作品 全3巻/作品 第%d巻' % v for v in colors])
+        pages = [page(self.root)]
+        store = L.Store(self.data)
+        whole, = store.apply_scan(L.scan(pages), pages)
+        self.assertTrue(store.needs_look(whole))
+        store.set_tags(whole, ['印'])
+        store.set_inside(whole, covers.look_inside(path))
+        store.close()
+        store = L.Store(self.data)
+        self.assertFalse(store.needs_look(whole))
+        books = store.apply_scan(L.scan(pages, insides=store.insides), pages)
+        shelf, = L.build_shelves(books)
+        self.assertEqual((shelf.name, [b.label for b in shelf.books], {b.kind for b in books}), ('[作者] 作品', ['1', '2', '3'], {'part'}))
+        self.assertEqual([store.tags.get(b.path) for b in shelf.books], [['印']] * 3)
+        self.assertEqual({b.file for b in books}, {path})
+        second = shelf.books[1]
+        out = os.path.join(self.data, 'x.jpg')
+        covers.create_cover(second.path, 'part', out)
+        with Image.open(out) as im:
+            self.assertGreater(im.getpixel((5, 5))[2], 150)         # 2巻だけが青い
+        self.assertEqual(covers.measure(second.path, 'part')['pages'], 4)
+        self.assertEqual(covers.list_pages(second.path, 'part')['names'], ['%d.jpg' % i for i in range(4)])
+        import duplicates as D
+        self.assertEqual(D.find_missing([second.path], set()), set())
+        # 1巻だけを隠す・別の本棚へ移す
+        hide, move = page(self.root, excludes=[second.path]), L.new_page(2, '別', works=[second.path])
+        self.assertEqual(sorted(b.title for b in L.scan([hide], insides=store.insides).books), ['作品 第1巻', '作品 第3巻'])
+        got = {b.title: b.page for b in L.scan([pages[0], move], insides=store.insides).books}
+        self.assertEqual(got, {'作品 第1巻': 1, '作品 第2巻': 2, '作品 第3巻': 1})
+        # 同人誌モードでも、書庫をフォルダとは数えない
+        self.assertEqual([len(s.names) for s in L.build_single_shelves(books, page(self.root, single=True))], [0])
+        os.utime(path, (1, 1))      # 書庫が変わったら、調べ直すまで1冊に戻す
+        self.assertEqual([b.kind for b in L.scan(pages, insides=store.insides).books], ['archive'])
+        os.remove(path)
+        self.assertEqual(D.find_missing([second.path], set()), {second.path})
+        store.close()
+
+    def test_old_japanese_zip(self):
+        path = self.p('古い.zip')
+        with zipfile.ZipFile(path, 'w') as z:
+            for v in (1, 2):
+                for i in range(3):
+                    z.writestr('XXXXXX%d/%d.jpg' % (v, i), RED)
+        with open(path, 'rb') as f:
+            raw = f.read()
+        with open(path, 'wb') as f:
+            f.write(raw.replace(b'XXXXXX1', b'v1\xff\xfd\xfe__'))
+        covers.look_inside(path)                                    # Shift_JIS として読めない名前でも落ちない
+        name = '表第1巻'.encode('cp932')
+        with open(path, 'wb') as f:
+            f.write(raw.replace(b'XXXXXX1', name[:7]).replace(b'XXXXXX2', name[:4] + b'2' + name[5:7]))
+        self.assertEqual(covers.look_inside(path), ['表第1巻', '表第2巻'])
+        self.assertEqual(len(covers.list_pages(path + '\\表第2巻', 'part')['names']), 3)
+
+    def test_children(self):
+        pages = {'%d.jpg' % i: RED for i in range(3)}
+        for names in (('[さ]作品', '第01巻'), ('[さ]作品', '第02巻'), ('[さ]作品', 'ファンブック', '公式ガイド'),
+                      ('[さ]作品', '画集', '画集 第01巻'), ('[ほ]別', '第01巻'), ('[ほ]別', '作品 設定集')):
+            write_folder(self.p(*names), pages)
+        books = L.scan([page(self.root)]).books
+        by = {b.title: b for b in books}
+        key = by['第02巻'].series_key
+        base = L.build_shelves(books)
+        self.assertEqual([(s.name, len(s.books)) for s in base], [('作品', 4), ('別', 2)])
+        children = {key: {'name': '作品', 'kana': 'さ', 'shelves': [
+            {'id': '1', 'name': '本', 'folders': [self.p('[さ]作品', 'ファンブック')]}, {'id': '2', 'name': '絵', 'folders': []}]}}
+        places = {}
+
+        def show(orders={}, books=books):
+            got = L.build_shelves(books, orders=orders, children=children, places=places)
+            return [(s.parent, s.name, [s.label(b) for b in s.books]) for s in got]
+        self.assertEqual(show()[1:], [('作品', '本', ['公式ガイド']), ('作品', '絵', []), ('', '別', show()[3][2])])
+        write_folder(self.p('[さ]作品', 'ファンブック', '後から'), pages)       # 後から増えた本も子棚に入る
+        self.assertEqual(show(books=L.scan([page(self.root)]).books)[1][2], ['公式ガイド', '後から'])
+        places[by['画集 第01巻'].path] = [key, '2']
+        places[by['作品 設定集'].path] = [key, '2']                # 別の作品からも移せる
+        self.assertEqual(show()[2:], [('作品', '絵', ['作品 設定集', '画集 第01巻']), ('', '別', ['1'])])
+        pair = [by['画集 第01巻'], by['作品 設定集']]
+        self.assertEqual(show({key + '//2': L.order_ids(pair), key: [key + '//2']})[1], ('作品', '絵', ['画集 第01巻', '作品 設定集']))
+        got = L.build_shelves(books, children=children, places=places)
+        self.assertEqual([(s.name, len(s.books)) for s in L.whole_works(got)], [('作品', 5), ('別', 1)])
+        self.assertEqual(len(got[0].books), 2)                  # 合わせても、元の棚は変わらない
+        self.assertEqual([s.heading for s in L.with_headings(got)], [0] * 4)
+        self.assertEqual([(s.name, s.heading, s.total) for s in L.with_headings(got[1:])][0], ('作品', 2, 3))
+        places[by['公式ガイド'].path] = [key, '']                  # 子棚のフォルダから、本編の棚へ
+        self.assertEqual(show()[1][2], [])
+        places[by['第01巻' if by['第01巻'].series_key == key else '第02巻'].path] = ['1/name:ない', '']     # 移した先がなければ元の棚
+        self.assertEqual(len(show()[0][2]), 3)
+        gone = [b for b in books if b.series_key != key and b.title != '作品 設定集']
+        self.assertEqual([x[1] for x in show(books=gone)], ['別'])       # 本のなくなった作品は、子棚ごと出さない
+
+    def test_rename_shelf(self):
+        pages = {'%d.jpg' % i: RED for i in range(3)}
+        for names in (('甲', 'A', '本1'), ('甲', 'A', '本2'), ('甲', 'B', '本3'), ('乙', 'A', '本4'), ('乙', '直下')):
+            write_folder(self.p(*names), pages)
+        p = page(self.root, single=True)
+        books = L.scan([p]).books
+        by = {b.title: b for b in books}
+        moves, renames, made = {by['本3'].path: [['', '甲'], ['', 'A']]}, {}, [[1, [['', '甲'], ['', '空']]], [2, [['', '甲']]]]
+
+        def rename(old, new):
+            nonlocal renames, made
+            renames, change, made = L.rename_shelf(books, p, old, new, moves, renames, made)
+            for b, names in change.items():
+                moves.pop(b.path) if names is None else moves.update({b.path: names})
+
+        def show():
+            got = L.build_single_shelves(books, p, moves=moves, made=[n for i, n in made if i == 1], renames=renames)
+            return {(s.parent, s.name): [b.title for b in s.books] for s in got}
+        base = show()
+        rename([('', '甲'), ('', 'A')], [('', '甲'), ('', '新')])     # 移した本も付いてくる。別の親棚の A は変わらない
+        self.assertEqual(show(), {('甲', '新'): ['本1', '本2', '本3'], ('甲', '空'): [], ('乙', 'A'): ['本4'], ('乙', '分類なし'): ['直下']})
+        rename([('', '甲')], [('こ', '親')])
+        self.assertEqual(show(), {('親', '新'): ['本1', '本2', '本3'], ('親', '空'): [], ('乙', 'A'): ['本4'], ('乙', '分類なし'): ['直下']})
+        self.assertIn([2, [['', '甲']]], made)      # 別の本棚の棚は変えない
+        write_folder(self.p('甲', 'A', '本5'), pages)       # 後から増えた本も、変えた名前の棚に入る
+        books = L.scan([p]).books
+        self.assertIn('本5', show()['親', '新'])
+        books = [b for b in books if b.title != '本5']
+        rename([('こ', '親'), ('', '新')], [('こ', '親'), ('', 'A')])
+        rename([('こ', '親')], [('', '甲')])
+        self.assertEqual((show(), renames), (base, {}))
+        rename([('', '甲')], [('', '乙')])          # ある棚と同じ名前にすると、まとまる
+        self.assertEqual(show()['乙', 'A'], ['本1', '本2', '本3', '本4'])
+
     def test_tags(self):
         write_zip(self.p('甲', 'a.zip'), {'a.jpg': RED})
         write_zip(self.p('甲', 'b.zip'), {'a.jpg': BLUE})

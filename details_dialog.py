@@ -115,11 +115,15 @@ class DetailsDialog(QDialog):
         reset = buttons.addButton('名前を自動のものに戻す', QDialogButtonBox.ResetRole)
         reset.setToolTip('作品名・作者名・サークル名を、ファイル名などから読んだものに戻します。タグはそのままです')
         reset.clicked.connect(lambda: [self.edits[k].setText(auto[k]) for k in DETAILS])
-        buttons.addButton('保存', QDialogButtonBox.AcceptRole).setDefault(True)
-        buttons.addButton('キャンセル', QDialogButtonBox.RejectRole)
+        save = buttons.addButton('保存', QDialogButtonBox.AcceptRole)
+        cancel = buttons.addButton('キャンセル', QDialogButtonBox.RejectRole)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+        # 入力欄の Enter は必ず「保存」にする。既定の指定は、画面に載せた後でないと効かない
+        for button in (reset, cancel):
+            button.setAutoDefault(False)
+        save.setDefault(True)
         self._show_chosen(tags)
 
     def _show_chosen(self, tags):

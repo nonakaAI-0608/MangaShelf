@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QHeaderView, QLabel, QProgr
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from cover_jobs import MeasureJobs
-from library import fold, split_issue
+from library import fold, real_file, split_issue, whole_works
 
 _SPAN = re.compile(r'\d+\s*[-~〜～]\s*\d+')     # 「01-06」のような、何巻分かをまとめた本
 GOOD, BAD, PLAIN = QColor('#a8d08d'), QColor('#ff9d7a'), QColor('#f0e4d4')
@@ -84,7 +84,7 @@ def find_missing(paths, seen):
     """
     missing, drives = set(), {}
     for path in paths:
-        if os.path.lexists(path):
+        if os.path.lexists(path) or os.path.lexists(real_file(path)):      # 書庫の中の巻は、書庫があるかを見る
             seen.add(path)
         elif path in seen or len(path) < 240:
             drive = os.path.splitdrive(path)[0] + os.sep
@@ -217,7 +217,7 @@ class DuplicatesWindow(QDialog):
         gone = find_missing(shown + [x for p in pairs for x in p], self.seen)
         # 展開したフォルダだけが消えたら、隠していた書庫を棚に出すために走査する
         rescan = any(folder in gone and archive not in gone for archive, folder in pairs)
-        back = {p for p in removed if os.path.lexists(p)}
+        back = {p for p in removed if os.path.lexists(real_file(p))}
         if gone:
             gone |= find_missing(everything, self.seen)
         try:
@@ -266,7 +266,7 @@ class DuplicatesWindow(QDialog):
         self.rows, self.pair_rows, wanted = {}, [], {}
         self.tree.clear()
         self.pairs.clear()
-        self.groups = find_groups(self.main.shelves, self.main.settings['not_duplicates'])
+        self.groups = find_groups(whole_works(self.main.shelves), self.main.settings['not_duplicates'])
         covered, heads, bold = {}, [], self.tree.font()
         bold.setBold(True)
         for number, (shelf, books) in enumerate(self.groups):
@@ -321,7 +321,7 @@ class DuplicatesWindow(QDialog):
                 place += '\n    %s → %s' % (volumes, name)
             if len(places) > 4:
                 place += '\n    ほか%dか所' % (len(places) - 4)
-        kind = '画像フォルダ' if book.kind == 'folder' else os.path.splitext(book.path)[1][1:].lower()
+        kind = '画像フォルダ' if book.kind == 'folder' else os.path.splitext(book.file)[1][1:].lower()
         item = QTreeWidgetItem(head, [place, kind])
         item.setData(0, Qt.UserRole, book)
         item.setToolTip(0, book.path)
@@ -458,7 +458,7 @@ class DuplicatesWindow(QDialog):
 
     def _show_file(self):
         if self._selected():
-            subprocess.Popen('explorer /select,"%s"' % self._selected().path)
+            subprocess.Popen('explorer /select,"%s"' % real_file(self._selected().path))
 
     def _exclude(self):
         if self._selected():
