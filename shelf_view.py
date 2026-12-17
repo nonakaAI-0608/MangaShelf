@@ -13,6 +13,8 @@ from PySide6.QtWidgets import QAbstractScrollArea, QToolTip
 from library import FAILED, READY, issue_lines, split_issue
 
 HEADER, BOARD, GAP, MARGIN = 40, 24, 14, 26
+LONG_PRESS = 380    # 本が浮かび上がるまでの長押し (ミリ秒)
+EDGE = 56           # 本を引っぱったまま近づけると、自動で送る端の幅
 LINE_GAP = 10       # 同じ作品の段と段の間
 TITLE_X = 48        # 見出しの文字の左端
 INDENT = 22         # 子棚の見出しの字下げ
@@ -103,6 +105,7 @@ class ShelfView(QAbstractScrollArea):
     shelf_menu = Signal(object, object)     # Series, 画面上の位置
     collapse_toggled = Signal(object)       # Series
     visible_changed = Signal(list)          # 見えている本の path
+    book_dropped = Signal(object, object, object, object)   # Book, 落とした棚, 次の本, 前の本
     thumb_missing = Signal(object)          # 画像が消えていた本
 
     def __init__(self, store, parent=None):
@@ -124,6 +127,15 @@ class ShelfView(QAbstractScrollArea):
         self.hover_row = None
         self.current = None
         self.press = None
+        self.movable = False        # 長押しで本を動かせるか
+        self.drag = None            # 動かしている本 {book, home, grab, pos, start, moved, target}
+        self.lift = 0.0             # 浮かび上がりの度合い 0～1
+        self.lift_anim = QVariantAnimation(self, duration=130, startValue=0.0, endValue=1.0)
+        self.lift_anim.valueChanged.connect(self._lifted)
+        self.hold_timer = QTimer(self, singleShot=True, interval=LONG_PRESS)
+        self.hold_timer.timeout.connect(self._begin_drag)
+        self.edge_timer = QTimer(self, interval=16)
+        self.edge_timer.timeout.connect(self._edge_scroll)
         self.cache = OrderedDict()  # (path, 背表紙か) -> (QPixmap, 要求した幅)
         self.cache_bytes = 0
         self.books = {}
@@ -166,7 +178,7 @@ class ShelfView(QAbstractScrollArea):
         for s in self.shelves:
             limit = self.shelf_lines.get(s.key, self.lines)
             n = len(s.books)
-            need = -(-n // fit)
+            need = max(1, -(-n // fit))     # 作ったばかりで空の棚も、1段ぶん見せる
             lines = need if limit == ALL_LINES else min(need, limit)
             per_line = fit if lines == need else -(-n // lines)
             if s.parent and s.parent_key in self.collapsed:
@@ -295,6 +307,7 @@ class ShelfView(QAbstractScrollArea):
 
     # ---- 外からの操作 ----
     def set_shelves(self, shelves):
+        self.cancel_drag()
         selected = self.current_book()
 
         def change():
@@ -328,6 +341,15 @@ class ShelfView(QAbstractScrollArea):
             if s.group == group:
                 self.verticalScrollBar().setValue(self.tops[i])
                 return
+
+    def reveal_shelf(self, key):
+        """その棚が見えるところまで動かす。閉じていれば開く。"""
+        row = next((i for i, s in enumerate(self.shelves) if s.key == key), None)
+        if row is None:
+            return
+        self.relayout(lambda: self.collapsed.difference_update({key, self.shelves[row].parent_key}))
+        bar, (top, height) = self.verticalScrollBar(), self.layout_rows[row][:2]
+        bar.setValue(max(min(bar.value(), top), top + height - self.viewport().height()))
 
     def current_book(self):
         if self.current is None:
@@ -401,18 +423,27 @@ class ShelfView(QAbstractScrollArea):
                 if y >= height or y + self.line_h < 0:
                     continue
                 self._paint_board(p, y + self.cell_h, width)
+                if not books:
+                    p.setFont(ui_font(13)[0])
+                    p.setPen(MUTED)
+                    p.drawText(QRectF(TITLE_X + self._indent(row), y, width, self.cell_h), Qt.AlignVCenter,
+                               '空の棚です。本を長押しして、ここへ引っぱると入ります。')
                 for i in range(line * per_line + lo, min(len(books), line * per_line + hi + 1)):
                     book = books[i]
                     visible.append(book.path)
+                    p.setOpacity(0.25 if self.drag and book is self.drag['book'] else 1)
                     if self.spines:
                         real = bool(book.spine) and book.path not in self.store.plain_spines
                         self._paint_spine(p, row, i, book, self._pixmap(book, True, wanted) if real else None)
                     else:
                         self._paint_book(p, row, i, book, self._pixmap(book, False, wanted))
+                p.setOpacity(1)
             if row == self.hover_row:
                 self._paint_arrows(p, row)
         if self.spines and self.hover:
             self._paint_preview(p, wanted)
+        if self.drag:
+            self._paint_drag(p, wanted)
         p.end()
         self.loader.request(wanted)
         if visible != self.last_visible:
@@ -593,6 +624,47 @@ class ShelfView(QAbstractScrollArea):
         p.fillRect(rect.adjusted(-5, -5, 5, 5), QColor(15, 10, 7, 235))
         p.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
 
+    def _paint_drag(self, p, wanted):
+        """落とす位置の印と、浮かび上がった本。"""
+        drag = self.drag
+        if drag['moved'] and drag['target']:
+            row, place = drag['target']
+            p.setPen(Qt.NoPen)
+            if place is None:       # 見出しの上。棚の中の位置は決めない
+                p.setPen(QPen(ACCENT, 2))
+                p.setBrush(QColor(255, 180, 84, 45))
+                p.drawRoundedRect(QRectF(4, self._top(row) + 2, self.viewport().width() - 8, HEADER - 4), 5, 5)
+            else:
+                line, col = place
+                x = MARGIN + col * self.step - self._offset(row) - self.spacing / 2
+                y = self._top(row) + HEADER + line * self.line_h
+                p.setBrush(ACCENT)
+                p.drawRoundedRect(QRectF(x - 2, y - 5, 4, self.cell_h + 8), 2, 2)
+        book, row, i = drag['book'], *drag['home']
+        real = self.spines and book.spine and book.path not in self.store.plain_spines
+        pixmap = self._pixmap(book, bool(real), wanted) if real or not self.spines else None
+        p.save()
+        p.translate(drag['pos'])
+        p.scale(1 + 0.1 * self.lift, 1 + 0.1 * self.lift)
+        cell = QRectF(-drag['grab'], self._book_rect(row, i).size())
+        rect = self._cover_rect(cell, pixmap) if pixmap is not None else cell
+        for n in range(6):          # ぼかした影
+            spread = n * 2.5 * self.lift
+            p.fillRect(rect.translated(5 * self.lift, 9 * self.lift).adjusted(-spread, -spread, spread, spread),
+                       QColor(0, 0, 0, 32))
+        if pixmap is not None:
+            p.drawPixmap(rect, pixmap, QRectF(pixmap.rect()))
+        elif self.spines:
+            color = QColor(book.color) if book.color else base_color(book)
+            p.fillRect(rect, color)
+            self._paint_vertical(p, rect, self.shelves[row].label(book), '', color)
+        else:
+            self._paint_placeholder(p, rect, book, self.shelves[row].label(book))
+        p.setPen(QPen(ACCENT, 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(rect)
+        p.restore()
+
     def _paint_placeholder(self, p, rect, book, title):
         color = base_color(book)
         p.fillRect(rect, color)
@@ -621,11 +693,101 @@ class ShelfView(QAbstractScrollArea):
             p.setPen(QPen(TITLE, 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.drawPath(path)
 
+    # ---- 長押しで本を動かす ----
+    def _begin_drag(self):
+        if not self.press or self.press[0] != 'shelf' or not self.press[4]:
+            return
+        pos, hit = self.press[2], self.press[4]
+        self.press = None
+        self.drag = {'book': self.shelves[hit[0]].books[hit[1]], 'home': hit, 'start': pos, 'pos': pos, 'moved': False,
+                     'grab': pos - self._book_rect(*hit).topLeft(), 'target': None}
+        self.hover = self.hover_row = None
+        QToolTip.hideText()
+        self.viewport().setCursor(Qt.ClosedHandCursor)
+        self.lift_anim.start()
+        self.edge_timer.start()
+
+    def _lifted(self, value):
+        self.lift = value
+        self.viewport().update()
+
+    def _move_drag(self, pos):
+        drag = self.drag
+        drag['pos'] = pos
+        if (pos - drag['start']).manhattanLength() > 8:
+            drag['moved'] = True
+        drag['target'] = self._drop_target(pos) if drag['moved'] else None
+        self.viewport().update()
+
+    def _drop_target(self, pos):
+        """落とす位置: (棚番号, (段, その段の何冊目の前か))。見出しや閉じた棚の上なら (棚番号, None)"""
+        row = self._row_at(pos.y()) if self.viewport().rect().contains(pos.toPoint()) else None
+        if row is None:
+            return None
+        y = pos.y() - self._top(row) - HEADER
+        if y < 0 or not self._is_open(row):
+            return row, None
+        _, _, lines, per_line = self.layout_rows[row]
+        line = max(0, min(int(y // self.line_h), lines - 1))
+        count = max(0, min(per_line, len(self.shelves[row].books) - line * per_line))
+        col = round((pos.x() + self._offset(row) - MARGIN + self.spacing / 2) / self.step)
+        return row, (line, max(0, min(col, count)))
+
+    def _edge_scroll(self):
+        """端に近づけている間、近いほど速く送る。"""
+        if not self.drag or not self.drag['moved']:
+            return
+        pos, size = self.drag['pos'], self.viewport().size()
+
+        def push(at, length):
+            near = max(0, EDGE - at) - max(0, at - (length - EDGE))
+            near = max(-1, min(near / EDGE, 1))
+            return -round(near * abs(near) * 24)
+        down, right = push(pos.y(), size.height()), push(pos.x(), size.width())
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.value() + down)
+        row = self._row_at(pos.y())
+        if right and not down and row is not None and self._max_offset(row):
+            self._set_offset(row, self._offset(row) + right)
+        if down or right:
+            self._move_drag(pos)
+
+    def cancel_drag(self):
+        """動かすのをやめる。動かしていたら True。"""
+        self.hold_timer.stop()
+        active, self.drag = self.drag is not None, None
+        if active:
+            self.edge_timer.stop()
+            self.lift_anim.stop()
+            self.viewport().setCursor(Qt.ArrowCursor)
+            self.viewport().update()
+        return active
+
+    def _drop(self):
+        drag = self.drag
+        self.cancel_drag()
+        if not drag['moved'] or not drag['target']:
+            return
+        row, place = drag['target']
+        shelf, before, after = self.shelves[row], None, None
+        if place is not None:
+            i = place[0] * self.layout_rows[row][3] + place[1]
+            before = shelf.books[i] if i < len(shelf.books) else None
+            after = shelf.books[i - 1] if i else None
+        self.book_dropped.emit(drag['book'], shelf, before, after)
+
+    def focusOutEvent(self, event):
+        self.cancel_drag()
+        super().focusOutEvent(event)
+
     # ---- 操作 ----
     def resizeEvent(self, event):
         self.relayout()
 
     def scrollContentsBy(self, dx, dy):
+        if self.drag:
+            self._move_drag(self.drag['pos'])
+            return
         self._update_hover(QPointF(self.viewport().mapFromGlobal(self.cursor().pos())))
         self.viewport().update()
 
@@ -708,9 +870,14 @@ class ShelfView(QAbstractScrollArea):
         if hit:
             self.current = hit
             self.viewport().update()
+            if self.movable:
+                self.hold_timer.start()
 
     def mouseMoveEvent(self, event):
         pos = event.position()
+        if self.drag:
+            self._move_drag(pos)
+            return
         if self.press and event.buttons() & Qt.LeftButton:
             if self.press[0] == 'track':
                 self._drag_track(self.press[1], pos.x(), self.press[2])
@@ -718,6 +885,7 @@ class ShelfView(QAbstractScrollArea):
             kind, row, start, offset, hit, dragging = self.press
             dx = pos.x() - start.x()
             if dragging or abs(dx) > 8:     # 横に引っぱったら棚を動かす。本は開かない
+                self.hold_timer.stop()
                 self.press = (kind, row, start, offset, hit, True)
                 if row is not None:
                     self._set_offset(row, offset - dx)
@@ -725,7 +893,14 @@ class ShelfView(QAbstractScrollArea):
         self._update_hover(pos)
 
     def mouseReleaseEvent(self, event):
-        if event.button() != Qt.LeftButton or not self.press:
+        if event.button() != Qt.LeftButton:
+            return
+        self.hold_timer.stop()
+        if self.drag:
+            self._drop()
+            self._update_hover(event.position())
+            return
+        if not self.press:
             return
         press, self.press = self.press, None
         pos = event.position()
@@ -747,6 +922,8 @@ class ShelfView(QAbstractScrollArea):
             self.open_book.emit(self.shelves[hit[0]].books[hit[1]])
 
     def contextMenuEvent(self, event):
+        if self.cancel_drag():
+            return
         pos, where = QPointF(event.pos()), event.globalPos()
         hit = self._hit(pos)
         if event.reason() == event.Reason.Keyboard:
@@ -764,7 +941,7 @@ class ShelfView(QAbstractScrollArea):
 
     def viewportEvent(self, event):
         if event.type() == QEvent.ToolTip:
-            hit = self._hit(QPointF(event.pos()))
+            hit = None if self.drag else self._hit(QPointF(event.pos()))
             if hit:
                 book = self.shelves[hit[0]].books[hit[1]]
                 s, error = self.shelves[hit[0]], book.error if book.state == FAILED else ''
@@ -773,6 +950,7 @@ class ShelfView(QAbstractScrollArea):
                     info = s.info(book)
                     lines = [info['title'], info['circle'] and 'サークル: ' + info['circle'],
                              info['author'] and '作者: ' + info['author'],
+                             'タグ: ' + '、'.join(self.store.tags[book.path]) if book.path in self.store.tags else '',
                              book.title if book.title != info['title'] else '', error]
                 QToolTip.showText(event.globalPos(), '\n'.join(filter(None, lines)), self.viewport())
             else:
@@ -796,7 +974,7 @@ class ShelfView(QAbstractScrollArea):
             super().keyPressEvent(event)
 
     def _move_selection(self, key):
-        opened = [r for r in range(len(self.shelves)) if self._is_open(r)]
+        opened = [r for r in range(len(self.shelves)) if self._is_open(r) and self.shelves[r].books]
         if not opened:
             return
         if self.current is None or self.current[0] not in opened:

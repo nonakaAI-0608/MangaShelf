@@ -17,7 +17,7 @@ class Settings:
         'pages': [], 'page': 1,                                 # 本棚と、開いている本棚
         'cover_width': 130, 'lines': 1, 'spines': False,        # 表紙の幅 / 1作品の段数 (0 はすべて) / 背表紙表示
         'shelf_lines': {}, 'collapsed': [], 'publishers': {}, 'authors': {},   # 棚ごとの段数 / 最小化 / 入力した出版社・作者
-        'not_duplicates': [], 'orders': {},                     # 重複ではない組 / 手動の並び (library.build_single_shelves)
+        'not_duplicates': [], 'orders': {}, 'made': [],         # 重複ではない組 / 手動の並び / 作った棚 [本棚の番号, names]
         'double_click': True, 'scroll_speed': 1.5, 'hide_extracted': True,
         'viewer': '', 'viewer_args': '"{path}"', 'reuse_neeview': True,
         'window': None, 'maximized': False}
@@ -69,34 +69,6 @@ def ask_text(parent, title, label, text=''):
     dialog.setCancelButtonText('キャンセル')
     dialog.resize(380, 120)
     return dialog.textValue().strip() if dialog.exec() else None
-
-
-def ask_fields(parent, title, note, fields, can_reset):
-    """複数の項目の入力。fields: [(key, 見出し, 今の値)]。キャンセルなら None、自動に戻すなら {}。"""
-    dialog = QDialog(parent)
-    dialog.setWindowTitle(title)
-    dialog.resize(560, 10)
-    form = QFormLayout(dialog)
-    form.addRow(_note(note))
-    edits = {}
-    for key, label, text in fields:
-        edits[key] = QLineEdit(text, clearButtonEnabled=True)
-        edits[key].setCursorPosition(0)
-        form.addRow(label, edits[key])
-    buttons = QDialogButtonBox()
-    reset = buttons.addButton('自動に戻す', QDialogButtonBox.ResetRole)
-    reset.setEnabled(can_reset)
-    reset.clicked.connect(lambda: dialog.done(2))
-    buttons.addButton('保存', QDialogButtonBox.AcceptRole).setDefault(True)
-    buttons.addButton('キャンセル', QDialogButtonBox.RejectRole)
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    form.addRow(buttons)
-    result = dialog.exec()
-    dialog.deleteLater()
-    if result == 2:
-        return {}
-    return {k: ' '.join(e.text().split()) for k, e in edits.items()} if result else None
 
 
 def confirm(parent, text, action):
@@ -177,7 +149,7 @@ class SettingsDialog(QDialog):
         self.single.toggled.connect(lambda on: self._page().update(single=on))
         right.addWidget(self.single)
         right.addWidget(_note('「作品名\\作者名など\\本」のフォルダ分けを親棚と子棚で表示し、巻数の代わりに題名を出します。'
-                              '本の右クリックで作品名・作者名・サークル名の編集と並び替えができます。'))
+                              '本は長押ししてから引っぱると、並び替えや別の棚への移動ができます。'))
         right.addWidget(QLabel('この本棚に並べるフォルダ'))
         right.addWidget(self.places, 3)
         right.addLayout(_row(_button('フォルダを追加…', lambda: self._add_to('roots', '並べるフォルダを選ぶ')),

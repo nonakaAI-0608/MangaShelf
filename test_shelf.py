@@ -391,6 +391,91 @@ class Files(unittest.TestCase):
         self.assertNotIn('新しい題', shelf.search_text(book))
         store.close()
 
+    def test_moves_and_made(self):
+        pages = {'%d.jpg' % i: RED for i in range(3)}
+        for names in (('甲', 'A', '本1'), ('甲', 'A', '本2'), ('甲', 'B', '本1'), ('乙', '直下')):
+            write_folder(self.p(*names), pages)
+        p = page(self.root, single=True)
+        books = {os.path.relpath(b.path, self.root): b for b in L.scan([p]).books}
+        one, two, other = (books[os.path.join('甲', *x)] for x in (('A', '本1'), ('A', '本2'), ('B', '本1')))
+        store = L.Store(self.data)
+
+        def show(made=(), orders={}):
+            shelves = L.build_single_shelves(books.values(), p, orders=orders, moves=store.moves, made=made)
+            return {(s.parent, s.name): s for s in shelves}
+        store.set_move(one, [('', '甲'), ('', 'B')])
+        got = show()
+        b = got['甲', 'B']
+        self.assertEqual(b.books, [one, other])
+        self.assertEqual(set(b.places), {one.path, os.path.dirname(other.path)})
+        self.assertEqual(got['甲', 'A'].places, [two.path])     # フォルダごとだと移した本を巻き込む
+        # 同じ名前の本が並んでも、順番を決められる
+        for order in ([one, other], [other, one]):
+            self.assertEqual(show(orders={b.key: L.order_ids(order)})['甲', 'B'].books, order)
+        made = [[['', '新'], ['', '子']], [['', '新']], [['', '空']]]
+        got = show(made)
+        self.assertEqual({k for k in got if k[0] == '新' or k[1] == '空'}, {('', '空'), ('新', '子')})
+        self.assertTrue(got['新', '子'].made and not got['新', '子'].books and not got['甲', 'A'].made)
+        store.close()
+        store = L.Store(self.data)
+        self.assertEqual(show()['甲', 'B'].books, [one, other])
+        store.set_move(one, None)
+        self.assertEqual(show()['甲', 'A'].books, [one, two])
+        store.close()
+
+    def test_tags(self):
+        write_zip(self.p('甲', 'a.zip'), {'a.jpg': RED})
+        write_zip(self.p('甲', 'b.zip'), {'a.jpg': BLUE})
+        a, b = sorted(L.scan([page(self.root)]).books, key=lambda x: x.path)
+        store = L.Store(self.data)
+        many = ['タグ%d' % i for i in range(500)]
+        store.set_tags(a, many)
+        store.set_tags(b, ['タグ10', '別'])
+        store.close()
+        store = L.Store(self.data)
+        self.assertEqual(store.tags[a.path], many)
+        counts = store.tag_counts()
+        self.assertEqual((len(counts), counts['タグ10'], list(counts)[2]), (501, 2, 'タグ2'))
+        self.assertEqual(store.tag_counts([b]), {'タグ10': 1, '別': 1})
+        store.set_tags(b, [])
+        self.assertNotIn(b.path, store.tags)
+        store.close()
+
+    def test_follow_moved_books(self):
+        """エクスプローラーで動かした本に、入力した情報が付いていく。"""
+        write_zip(self.p('甲', 'A', 'x.zip'), {'a.jpg': RED})
+        write_folder(self.p('甲', 'A', 'y'), {'%d.jpg' % i: RED for i in range(3)})
+        write_folder(self.p('甲', 'A', 'z'), {'%d.jpg' % i: RED for i in range(3)})
+        for n, name in enumerate(('x.zip', 'y', 'z')):
+            os.utime(self.p('甲', 'A', name), (10 ** 9 + n * 100,) * 2)
+        p = page(self.root, single=True)
+        store = L.Store(self.data)
+
+        def books():
+            return {os.path.basename(b.path): b for b in store.apply_scan(L.scan([p]), [p])}
+        for b in books().values():
+            store.set_tags(b, [b.title])
+            store.set_details(b, {'circle': '丸' + b.title})
+            store.set_move(b, [['', '移した先']])
+        os.makedirs(self.p('乙', 'B'))
+        os.rename(self.p('甲', 'A', 'x.zip'), self.p('乙', 'B', 'x2.zip'))
+        os.rename(self.p('甲', 'A', 'y'), self.p('乙', 'B', 'y'))
+        os.rename(self.p('甲'), self.p('丙'))       # z は上のフォルダの名前だけが変わる
+        got = books()
+        for name, title in (('x2.zip', 'x'), ('y', 'y'), ('z', 'z')):
+            path = got[name].path
+            self.assertEqual((store.tags.get(path), store.details.get(path)), ([title], {'circle': '丸' + title}))
+            self.assertEqual(path in store.moves, name == 'z')
+        store.close()
+        store = L.Store(self.data)
+        self.assertEqual(len(store.tags), 3)
+        # 片方が残っている(コピーした)だけなら、元の本の情報は動かさない
+        import shutil
+        shutil.copy2(self.p('乙', 'B', 'x2.zip'), self.p('丙', 'copy.zip'))
+        got = books()
+        self.assertTrue(got['x2.zip'].path in store.tags and got['copy.zip'].path not in store.tags)
+        store.close()
+
     def test_find_shift(self):
         import random
         from PIL import Image
