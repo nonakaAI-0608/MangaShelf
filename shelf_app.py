@@ -19,18 +19,21 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from cover_jobs import CoverJobs, InsideJobs, NovelJobs
 from library import (FAILED, GROUPS, PENDING, READY, UNSORTED, Store, auto_details, build_shelves, build_single_shelves,
                      clean_author, clean_publisher, fold, folder_names, is_under, new_page, order_ids, page_bases, rename_shelf,
-                     child_key, folder_place, renamed, scan, set_credits, shelf_key, split_tag, top_key, with_headings)
+                     by_added, child_key, folder_place, renamed, scan, set_credits, shelf_key, split_tag, top_key,
+                     with_headings)
 from settings_dialog import Settings, SettingsDialog, ask_text, confirm
 from shelf_view import ALL_LINES, ShelfView
 from viewer import launch
 
 APP_NAME = '漫画本棚'
-VERSION = '0.12.0'
+VERSION = '0.13.0'
 MAX_LINES = 10      # 段数スライダーの上限。その1つ右が「すべて」
 BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
 RATINGS = (('評価: すべて', None), ('★5', 5), ('★4 以上', 4), ('★3 以上', 3), ('★2 以上', 2), ('★1 以上', 1),
            ('評価なし', 0))
+READS = (('既読: すべて', None), ('未読だけ', 'unread'), ('新着だけ', 'new'), ('既読だけ', 'read'))
+SORTS = (('並び: 名前順', 'name'), ('並び: 追加日順', 'added'))
 TEXT_SIZES = (80, 160)      # 見出しと棚板の文字の大きさ (%) の範囲
 CROPS = (('自動', None), ('左端', 0.0), ('少し左', 0.35), ('中央', 0.5), ('少し右', 0.65), ('右端', 1.0),
          ('切り出さない', -1.0))
@@ -254,6 +257,21 @@ class MainWindow(QMainWindow):
         self.rating.setToolTip('付けた評価で絞り込みます')
         self.rating.currentIndexChanged.connect(lambda: self._apply_filter())
         second.addWidget(self.rating)
+        self.read_filter = QComboBox()
+        for text, value in READS:
+            self.read_filter.addItem(text, value)
+        self.read_filter.setToolTip('未読の本・新着の本・既読の本だけに絞り込みます。'
+                                    'ビューワーで開いた本は既読になります (右クリックで切り替え)')
+        self.read_filter.currentIndexChanged.connect(lambda: self._apply_filter())
+        second.addWidget(self.read_filter)
+        self.sort = QComboBox()
+        for text, value in SORTS:
+            self.sort.addItem(text, value)
+        self.sort.setCurrentIndex(max(0, self.sort.findData(self.settings['sort'])))
+        self.sort.setToolTip('追加日順: 新しく加わった本のある作品から並べます')
+        self.sort.currentIndexChanged.connect(lambda: (self.settings.update(sort=self.sort.currentData()),
+                                                       self._apply_filter()))
+        second.addWidget(self.sort)
         second.addSpacing(10)
         second.addWidget(QLabel('文字'))
         self.text_slider = QSlider(Qt.Horizontal, minimum=TEXT_SIZES[0] // 10, maximum=TEXT_SIZES[1] // 10,
@@ -351,6 +369,7 @@ class MainWindow(QMainWindow):
 
     def _apply_operation(self):
         self.view.double_click = self.settings['double_click']
+        self.view.new_days = max(0, self.settings['new_days'])
         self.view.speed = max(0.5, min(self.settings['scroll_speed'], 5.0))
 
     def _text_size(self, page_id=None):
@@ -513,6 +532,7 @@ class MainWindow(QMainWindow):
         self.publisher.setCurrentIndex(0)
         self.favorite_button.setChecked(False)
         self.rating.setCurrentIndex(0)
+        self.read_filter.setCurrentIndex(0)
         self.view.setFocus()
 
     def _has_tags(self, book, words):
@@ -539,9 +559,17 @@ class MainWindow(QMainWindow):
                 self.publisher.addItem(text, data)
             self.publisher.setCurrentIndex(max(0, self.publisher.findData(now)))
 
+    def _filtering_marks(self):
+        return (self.favorite_button.isChecked() or self.rating.currentData() is not None
+                or self.read_filter.currentData() is not None)
+
     def _marked(self, book):
-        """お気に入りと評価の絞り込みに当てはまるか。"""
+        """お気に入り・評価・既読の絞り込みに当てはまるか。"""
         if self.favorite_button.isChecked() and book.path not in self.store.favorites:
+            return False
+        reading = self.read_filter.currentData()
+        if reading == 'new' and not self.store.is_new(book, self.view.new_days) or \
+                reading == 'unread' and self.store.is_read(book) or reading == 'read' and not self.store.is_read(book):
             return False
         rating = self.rating.currentData()
         have = self.store.ratings.get(book.path, 0)
@@ -550,7 +578,7 @@ class MainWindow(QMainWindow):
     def _apply_filter(self):
         words = fold(self.search.text()).split()
         publisher = self.publisher.currentData()
-        marks = self.favorite_button.isChecked() or self.rating.currentData() is not None
+        marks = self._filtering_marks()
         wide = self._wide() and bool(words or publisher or marks)     # 何も探していなければ、開いている本棚を出す
         scope = self._scope() if wide else self.shelves
         owners = {s.key for s in scope if s.publisher == publisher}      # 子棚は、元の作品の出版社でも探せる
@@ -569,6 +597,8 @@ class MainWindow(QMainWindow):
                                                    for w in words))]
                 if hits:
                     shelves.append(s.with_books(hits))
+        if self.sort.currentData() == 'added':
+            shelves = by_added(shelves)
         # 別の本棚の棚が混じるので、引っぱって動かせるのは1つの本棚を見ているときだけ
         self.view.movable = not wide
         self.view.page_names = {p['id']: p['name'] for p in self.settings['pages']} if wide else {}
@@ -583,7 +613,7 @@ class MainWindow(QMainWindow):
         if scope:
             text, button = '条件に当てはまる本はありません。', False
             if marks:
-                text += '\n「♥ お気に入り」や評価の絞り込みを外すと、すべての本が出ます (Esc)。'
+                text += '\n「♥ お気に入り」・評価・既読の絞り込みを外すと、すべての本が出ます (Esc)。'
         elif self.scanner.running():
             text, button = '本を探しています…', False
         elif page['roots'] or page['works']:
@@ -724,10 +754,20 @@ class MainWindow(QMainWindow):
                     self._update_status()
                     return
             launch(exe, self.settings['viewer_args'], path, self.settings['reuse_neeview'])
+            self._opened(book)
             self.message.setText('開きました: ' + book.title + (
                 '  (1つの書庫に何巻も入っているため、書庫の最初から開きます)' if whole else ''))
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, '本を開けませんでした。「設定」でビューワーを確認してください。\n\n%s' % e)
+
+    def _opened(self, book):
+        """ビューワーで開いた本を既読にする (設定で切れる)。新着の印もこれで消える。"""
+        if not self.settings['auto_read']:
+            return
+        self.store.set_read(book, True)
+        if self.read_filter.currentData() in ('unread', 'new'):
+            self._apply_filter()
+        self.view.viewport().update()
 
     def _is_novel(self, book):
         if book.kind != 'archive' or not book.path.lower().endswith('.epub'):
@@ -747,6 +787,7 @@ class MainWindow(QMainWindow):
         if not error:
             try:
                 launch(self.settings['viewer'], self.settings['viewer_args'], pdf, self.settings['reuse_neeview'])
+                self._opened(book)
                 self.message.setText('開きました: ' + book.title)
                 return
             except OSError as e:
@@ -770,6 +811,8 @@ class MainWindow(QMainWindow):
         menu.addAction('お気に入りから外す' if favorite else '♥ お気に入りに追加',
                        lambda: self._set_marks([book], favorite=not favorite))
         self._rating_menu(menu, [book])
+        read = self.store.is_read(book)
+        menu.addAction('未読に戻す' if read else '✓ 既読にする', lambda: self._set_read([book], not read))
         menu.addAction('開く', lambda: self.open_book(book))
         if foreign:
             self._add_jump(menu, home, book)
@@ -825,12 +868,21 @@ class MainWindow(QMainWindow):
                 self.store.set_rating(b, rating)
             if favorite is not None:
                 self.store.set_favorite(b, favorite)
-        if self.favorite_button.isChecked() or self.rating.currentData() is not None:
+        if self._filtering_marks():
             self._apply_filter()        # 絞り込みから外れた本を消す
         self.view.viewport().update()
         what = ('お気に入りに追加しました' if favorite else 'お気に入りから外しました') if favorite is not None else \
             ('評価を ★%d にしました' % rating if rating else '評価を外しました')
         self.message.setText('%s: %s' % (what, books[0].title if len(books) == 1 else '%d冊' % len(books)))
+
+    def _set_read(self, books, on):
+        for b in books:
+            self.store.set_read(b, on)
+        if self.read_filter.currentData() is not None:
+            self._apply_filter()
+        self.view.viewport().update()
+        self.message.setText('%s: %s' % ('既読にしました' if on else '未読に戻しました',
+                                         books[0].title if len(books) == 1 else '%d冊' % len(books)))
 
     def _many_menu(self, books, pos):
         """何冊か選んで右クリックしたとき。"""
@@ -841,6 +893,8 @@ class MainWindow(QMainWindow):
         menu.addAction('♥ お気に入りに追加', lambda: self._set_marks(books, favorite=True))
         menu.addAction('お気に入りから外す', lambda: self._set_marks(books, favorite=False))
         self._rating_menu(menu, books)
+        menu.addAction('✓ 既読にする', lambda: self._set_read(books, True))
+        menu.addAction('未読に戻す', lambda: self._set_read(books, False))
         menu.addSeparator()
         menu.addAction('選ぶのをやめる (Esc)', self.view.clear_selection)
         menu.exec(pos)
@@ -1412,6 +1466,9 @@ class MainWindow(QMainWindow):
                              **{kind: {k: v for k, v in self.settings[kind].items() if int(k.split('/')[0]) in ids}
                                 for kind in ('renames', 'children')})
         self._apply_operation()
+        if self.read_filter.currentData() == 'new':
+            self._apply_filter()
+        self.view.viewport().update()
         if before != (self.settings['pages'], self.settings['hide_extracted']):
             self._fill_tabs()
             self._show_page()

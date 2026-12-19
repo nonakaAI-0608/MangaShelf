@@ -730,6 +730,90 @@ class Files(unittest.TestCase):
                 self.color(self.p(name))
         self.assertEqual(self.color(self.p('bad_image.zip')), 'red')    # 次の画像で代用
 
+    def test_reads_and_new(self):
+        """開いた(既読にした)本と、走査で新しく見つかった本(新着)。"""
+        import time
+        write_zip(self.p('甲', 'a.zip'), {'a.jpg': RED})
+        os.utime(self.p('甲', 'a.zip'), (10 ** 9,) * 2)
+        p = page(self.root)
+        store = L.Store(self.data)
+        (a,) = store.apply_scan(L.scan([p]), [p])
+        # 初めて並べる本棚の本は、全部が新着にならないよう更新日時を追加日にする
+        self.assertEqual(a.added, 10 ** 9)
+        self.assertFalse(store.is_new(a))
+        write_zip(self.p('乙', 'x.zip'), {'a.jpg': RED})       # 作ったばかりのファイルでも、初回の走査では新着にしない
+        q = L.new_page(2, '別', [self.p('乙')])
+        p = L.new_page(1, '漫画', [self.p('甲')])
+        books = {b.title: b for b in store.apply_scan(L.scan([p, q]), [p, q])}
+        self.assertEqual((store.is_new(books['a']), store.is_new(books['x'])), (False, False))
+        write_zip(self.p('甲', 'b.zip'), {'a.jpg': RED})
+        books = {b.title: b for b in store.apply_scan(L.scan([p, q]), [p, q])}
+        del books['x']
+        a, b = books['a'], books['b']
+        self.assertEqual(a.added, 10 ** 9)                      # 前からある本の追加日は変わらない
+        self.assertLess(abs(b.added - time.time()), 60)
+        self.assertEqual((store.is_new(a), store.is_new(b)), (False, True))
+        self.assertFalse(store.is_new(b, days=0))                # 0 日なら印を付けない
+        self.assertFalse(store.is_new(b, now=time.time() + L.NEW_DAYS * 86400 + 1))     # 期間が過ぎた
+        self.assertEqual([s.name for s in L.by_added(L.build_shelves(list(books.values())))], ['b', 'a'])
+        store.set_read(b, True)                                  # 開くと新着ではなくなる
+        self.assertEqual((store.is_read(b), store.is_new(b)), (True, False))
+        store.close()
+        store = L.Store(self.data)
+        loaded = {x.title: x for x in store.load()}
+        self.assertEqual((loaded['b'].added, store.is_read(loaded['b']), store.is_read(loaded['a'])),
+                         (b.added, True, False))
+        os.rename(self.p('甲', 'b.zip'), self.p('甲', 'c.zip'))   # 名前を変えても、既読と追加日は付いていく
+        (c,) = [x for x in store.apply_scan(L.scan([p, q]), [p, q]) if x.title == 'c']
+        self.assertEqual((c.added, store.is_read(c), store.is_new(c)), (b.added, True, False))
+        store.set_read(c, False)
+        self.assertEqual((store.reads, store.is_new(c)), ({}, True))
+        store.close()
+
+    def test_added_column_migration(self):
+        """v0.12.0 までの一覧(追加日の列がない)を、表紙を作り直さずに引き継ぐ。"""
+        import sqlite3
+        os.makedirs(self.data)
+        db = sqlite3.connect(os.path.join(self.data, 'library.db'))
+        db.execute('PRAGMA user_version=%d' % L.DB_VERSION)
+        db.execute('CREATE TABLE books (path TEXT PRIMARY KEY, kind TEXT, title TEXT, series_key TEXT, '
+                   'series_name TEXT, kana TEXT, mtime INTEGER, size INTEGER, state INTEGER, error TEXT, '
+                   "page INTEGER, folder TEXT, spine INTEGER, color TEXT, publisher TEXT, author TEXT DEFAULT '')")
+        db.execute("INSERT INTO books VALUES ('x.zip', 'archive', 'x', '1/name:|x', 'x', '', 12345, 9, 1, '', 1, '', "
+                   "1, '#fff', '出版社', '作者')")
+        db.commit()
+        db.close()
+        store = L.Store(self.data)
+        (x,) = store.load()
+        self.assertEqual((x.state, x.spine, x.publisher, x.added, x.fresh), (L.READY, 1, '出版社', 12345, 0))
+        self.assertFalse(store.is_new(x))
+        store.close()
+
+    def test_by_added(self):
+        """追加日順: 子棚は元の作品と、同人誌モードでは同じ親棚の棚とまとめて動く。"""
+        pages = {'%d.jpg' % i: RED for i in range(3)}
+        for names in (('[あ]古い', '第01巻'), ('[い]新しい', '第01巻'), ('[い]新しい', '外伝', '外伝1'),
+                      ('[う]中', '第01巻')):
+            write_folder(self.p(*names), pages)
+        books = L.scan([page(self.root)]).books
+        added = {'古い': 100, '新しい': 300, '外伝1': 50, '中': 200}
+        for b in books:
+            b.added = added.get(b.title, added.get(b.series_name))
+        key = next(b.series_key for b in books if b.series_name == '新しい')
+        children = {key: {'name': '新しい', 'kana': 'い', 'shelves': [
+            {'id': '1', 'name': '外伝', 'folders': [self.p('[い]新しい', '外伝')]}]}}
+        got = L.by_added(L.build_shelves(books, children=children))
+        self.assertEqual([s.name for s in got], ['新しい', '外伝', '中', '古い'])
+        for b in books:
+            b.added = 999 if b.title == '外伝1' else added.get(b.series_name)
+        got = L.by_added(L.build_shelves(books, children=children))
+        self.assertEqual([s.name for s in got], ['新しい', '外伝', '中', '古い'])
+        # 同人誌モード
+        single = L.build_single_shelves(books, page(self.root, single=True))
+        order = [s.parent or s.name for s in L.by_added(single)]
+        self.assertEqual(order[0], '新しい')
+        self.assertEqual(order.index('中') < order.index('古い'), True)
+
     def test_originals_untouched(self):
         write_zip(self.p('作品', '1.zip'), {'a.jpg': RED})
         write_folder(self.p('作品', '2'), {'%d.jpg' % i: RED for i in range(3)})

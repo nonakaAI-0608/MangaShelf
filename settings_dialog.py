@@ -7,9 +7,9 @@ import traceback
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QMessageBox, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
-from library import new_page
+from library import NEW_DAYS, new_page
 
 NOVEL_SIZES = [('小さめ', 100), ('標準', 115), ('大きめ', 130), ('特大', 150)]        # 小説の文字の大きさ (0.1pt)
 
@@ -27,6 +27,8 @@ class Settings:
         'novel_pages': True, 'novel_size': 115,                 # 小説を縦書きのページにして NeeView で開く / 文字の大きさ
         'search_all': False,                                    # すべての本棚から検索する
         'search_memo': False,                                   # 巻ごとのメモも検索する
+        'sort': 'name',                                         # 棚の並び: 名前順 (name) / 追加日順 (added)
+        'new_days': NEW_DAYS, 'auto_read': True,                # 新着の印を付けておく日数 (0 で付けない) / 開いた本を既読にする
         'text_sizes': {},                                       # 見出しと棚板の文字の大きさ (%) {本棚の番号: 値}
         'window': None, 'maximized': False}
 
@@ -132,7 +134,8 @@ class SettingsDialog(QDialog):
                 'double_click': self.open_with.currentData(), 'scroll_speed': self.speed.value() / 10,
                 'viewer': self.viewer.text().strip().strip('"'), 'viewer_args': self.args.text(),
                 'reuse_neeview': self.reuse.isChecked(), 'novel_pages': self.novel.isChecked(),
-                'novel_size': self.novel_size.currentData()}
+                'novel_size': self.novel_size.currentData(),
+                'new_days': self.new_days.value(), 'auto_read': self.auto_read.isChecked()}
 
     # ---- 本棚 ----
     def _pages_tab(self):
@@ -267,6 +270,13 @@ class SettingsDialog(QDialog):
         self.hide_extracted = QCheckBox('同じ名前の展開済みフォルダがある zip / rar などは表示しない')
         self.hide_extracted.setChecked(settings['hide_extracted'])
         form.addRow('', self.hide_extracted)
+        self.new_days = QSpinBox(minimum=0, maximum=365, suffix=' 日', specialValueText='付けない')
+        self.new_days.setValue(max(0, min(settings['new_days'], 365)))
+        self.new_days.setToolTip('再読み込みで新しく見つかった本に「新着」の印を付けておく日数。開くか既読にすると消えます')
+        form.addRow('新着の印', self.new_days)
+        self.auto_read = QCheckBox('ビューワーで開いた本を既読にする')
+        self.auto_read.setChecked(settings['auto_read'])
+        form.addRow('', self.auto_read)
         return tab
 
     # ---- ビューワー ----

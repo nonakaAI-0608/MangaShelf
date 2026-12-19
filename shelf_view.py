@@ -10,7 +10,9 @@ from PySide6.QtGui import (QColor, QFont, QFontMetrics, QImage, QLinearGradient,
                            QPixmap, QPolygonF)
 from PySide6.QtWidgets import QAbstractScrollArea, QToolTip
 
-from library import FAILED, READY, issue_lines, split_issue, volume_name
+import time
+
+from library import FAILED, NEW_DAYS, READY, issue_lines, split_issue, volume_name
 
 HEADER, BOARD, GAP, MARGIN = 40, 24, 14, 26     # 見出しと棚板の高さは、文字の大きさに合わせて変わる (ShelfView.header)
 LONG_PRESS = 380    # 本が浮かび上がるまでの長押し (ミリ秒)
@@ -25,6 +27,8 @@ WALL = QColor('#2b211b')
 TITLE = QColor('#f6ead9')
 MUTED = QColor('#b9a28a')
 ACCENT = QColor('#ffb454')
+NEW_MARK = QColor('#ff6b4a')      # 新着の印
+READ_MARK = QColor('#8fd18b')     # 既読の印
 FAVORITE = QColor('#ff6f8a')
 PLACEHOLDERS = ['#5b6f82', '#7a5c68', '#5f7560', '#80694c', '#625f85', '#4f7577']
 SIDEWAYS = set('ー～〜-‐―…‥()（）[]［］【】「」『』<>＜＞=＝:：')   # 縦書きの背で横倒しにする文字
@@ -124,6 +128,7 @@ class ShelfView(QAbstractScrollArea):
         self.selected = []          # Ctrl・Shift を押しながら選んだ本の path (選んだ順)
         self.anchor = None          # Shift で範囲を選ぶときの起点 (棚番号, 本番号)
         self.double_click = True
+        self.new_days = NEW_DAYS    # 新着の印を付けておく日数
         self.speed = 1.5            # スクロールの速さ
         self.layout_rows = []       # 棚ごとの (上端, 高さ, 段数, 1段の冊数)
         self.tops = []
@@ -630,8 +635,36 @@ class ShelfView(QAbstractScrollArea):
             p.setPen(QColor('#fff3e0'))
             p.drawText(QRectF(cell.x() - 2, cell.bottom(), cell.width() + 4, self.board), Qt.AlignCenter, label)
 
+    def _paint_reading(self, p, book, rect):
+        """左下に「新着」か既読の印。背表紙では小さな印だけ。"""
+        new = self.store.is_new(book, self.new_days)
+        read = not new and self.store.is_read(book)
+        if not (new or read):
+            return
+        if self.spines:
+            p.setPen(Qt.NoPen)
+            p.setBrush(NEW_MARK if new else READ_MARK)
+            c = QPointF(rect.center().x(), rect.bottom() - 6)      # 背の下端 (巻数の下)
+            if new:
+                p.drawEllipse(c, 3.5, 3.5)
+            else:
+                p.setPen(QPen(READ_MARK, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                p.drawPolyline(QPolygonF([c + QPointF(-3.5, 0), c + QPointF(-1, 2.5), c + QPointF(3.5, -2.5)]))
+            return
+        size = max(9, min(13, round(self.cover_w / 11)))
+        p.setFont(ui_font(size, True)[0])
+        text = '新着' if new else '✓既読'
+        box = QRectF(rect.x() + 2, rect.bottom() - size * 1.8 - 2, fit_text(text, size, True, 1000)[1] + 10, size * 1.8)
+        p.setPen(Qt.NoPen)
+        p.setBrush(NEW_MARK if new else QColor(20, 14, 10, 190))
+        p.drawRoundedRect(box, 4, 4)
+        p.setPen(QColor('#fffaf2') if new else READ_MARK)
+        p.drawText(box, Qt.AlignCenter, text)
+
     def _paint_badges(self, p, book, rect, picked):
-        """お気に入りのハートと評価の星。背表紙では小さな印だけ。"""
+        """お気に入りのハートと評価の星、新着・既読の印。背表紙では小さな印だけ。"""
+        self._paint_reading(p, book, rect)
         rating = self.store.ratings.get(book.path)
         favorite = book.path in self.store.favorites
         if picked:      # 選んだ印
@@ -1092,6 +1125,10 @@ class ShelfView(QAbstractScrollArea):
                 marks = ('♥ お気に入り' if book.path in self.store.favorites else '',
                          '★' * rating + '☆' * (5 - rating) if rating else '')
                 memo = self.store.memos.get(book.path, '')
+                read = self.store.reads.get(book.path)
+                marks += ('新着' if self.store.is_new(book, self.new_days) else '',
+                          time.strftime('既読 %Y/%m/%d', time.localtime(read)) if isinstance(read, int) else '',
+                          time.strftime('追加 %Y/%m/%d', time.localtime(book.added)) if book.added else '')
                 lines += ['   '.join(filter(None, marks)),
                           'メモ: ' + (memo if len(memo) <= 200 else memo[:200] + '…') if memo else '', error]
                 QToolTip.showText(event.globalPos(), '\n'.join(filter(None, lines)), self.viewport())

@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 from functools import lru_cache
 
@@ -277,23 +278,25 @@ def inner_volumes(images):
 class Book:
     __slots__ = ('path', 'kind', 'title', 'series_key', 'series_name', 'kana', 'mtime', 'size',
                  'state', 'error', 'page', 'folder', 'spine', 'color', 'publisher', 'author',
-                 'order', 'label', 'search')
+                 'order', 'label', 'search', 'added', 'fresh')
 
     def __init__(self, path, kind, title, series_key, series_name, kana, mtime, size,
-                 state=PENDING, error='', page=1, folder='', spine=0, color='', publisher='', author=''):
+                 state=PENDING, error='', page=1, folder='', spine=0, color='', publisher='', author='', added=0, fresh=0):
         self.path, self.kind, self.title = path, kind, title
         self.series_key, self.series_name, self.kana = series_key, series_name, kana
         self.mtime, self.size, self.state, self.error = mtime, size, state, error
         self.page, self.folder = page, folder       # 本棚の番号 / 作品フォルダ
         self.spine, self.color, self.publisher = spine, color, publisher    # 背表紙画像の有無 / 地の色 / 出版社
         self.author = author
+        self.added = added or 0     # 棚に加わった日時 (走査で初めて見つけたとき)。0 は未記録
+        self.fresh = fresh or 0     # 1: 前からある本棚に後から加わった本 (新着の印の対象)。0: 初回の走査・移行で日時を推測した本
         self.order, self.label = parse_volume(title, series_name)
         self.search = fold(title)
 
     def row(self):
         return (self.path, self.kind, self.title, self.series_key, self.series_name, self.kana,
                 self.mtime, self.size, self.state, self.error, self.page, self.folder, self.spine, self.color,
-                self.publisher, self.author)
+                self.publisher, self.author, self.added, self.fresh)
 
     @property
     def file(self):
@@ -622,6 +625,23 @@ def with_headings(shelves):
     return result
 
 
+def newest(books):
+    return max((b.added for b in books), default=0)
+
+
+def by_added(shelves):
+    """新しく加わった本のある作品から順に並べる。子棚は元の作品と、同じ親棚の棚はまとめて動かす。"""
+    families = []
+    for s in shelves:
+        family = s.parent_key if (s.child or s.parent_key and s.single) else s.key
+        if families and families[-1][0] == family:
+            families[-1][1].append(s)
+        else:
+            families.append((family, [s]))
+    families.sort(key=lambda f: -newest([b for s in f[1] for b in s.books]))
+    return [s for _, group in families for s in group]
+
+
 # ---- 走査 -------------------------------------------------------------
 
 class ScanResult:
@@ -793,8 +813,9 @@ def scan(pages, progress=lambda count, folder: None, stopped=lambda: False, hide
 # ---- 保存 -------------------------------------------------------------
 
 _COLUMNS = 'path, kind, title, series_key, series_name, kana, mtime, size, state, error, page, folder, '\
-           'spine, color, publisher, author'
-NAMED = ('tags', 'moves', 'places', 'ratings', 'favorites', 'memos')     # 本ごとに覚える、利用者が付けた情報
+           'spine, color, publisher, author, added, fresh'
+NAMED = ('tags', 'moves', 'places', 'ratings', 'favorites', 'memos', 'reads')     # 本ごとに覚える、利用者が付けた情報
+NEW_DAYS = 7        # 新しく見つかった本に「新着」の印を付けておく日数 (開くか既読にすると消える)
 DB_VERSION = 2       # 表紙の作り方や記録する項目を変えたら増やす。一覧と表紙が作り直される
 
 
@@ -829,6 +850,12 @@ class Store:
             # v0.3.1 までの一覧。作者の書いてある epub だけ読み直す
             self.db.execute("ALTER TABLE books ADD COLUMN author TEXT DEFAULT ''")
             self.db.execute("UPDATE books SET state=0 WHERE path LIKE '%.epub'")
+        if 'added' not in [r[1] for r in self.db.execute('PRAGMA table_info(books)')]:
+            # v0.12.0 までの一覧。いつ加わったかは分からないので、ファイルの更新日時で代える
+            self.db.execute('ALTER TABLE books ADD COLUMN added INTEGER DEFAULT 0')
+            self.db.execute('UPDATE books SET added=mtime')
+        if 'fresh' not in [r[1] for r in self.db.execute('PRAGMA table_info(books)')]:
+            self.db.execute('ALTER TABLE books ADD COLUMN fresh INTEGER DEFAULT 0')
         # 横長の表紙を切り出す位置(利用者が選んだ本だけ)
         self.db.execute('CREATE TABLE IF NOT EXISTS crops (path TEXT PRIMARY KEY, position REAL)')
         self.db.execute('CREATE TABLE IF NOT EXISTS plain_spines (path TEXT PRIMARY KEY)')
@@ -838,7 +865,7 @@ class Store:
         self.db.execute('CREATE TABLE IF NOT EXISTS details (path TEXT PRIMARY KEY, title TEXT, author TEXT, circle TEXT)')
         self.details = {r[0]: {k: v for k, v in zip(DETAILS, r[1:]) if v is not None}
                         for r in self.db.execute('SELECT path, title, author, circle FROM details')}
-        # 付けたタグ、アプリの中で移した先の棚、評価 (1～5)、お気に入り、メモ (どれも JSON)
+        # 付けたタグ、アプリの中で移した先の棚、評価 (1～5)、お気に入り、メモ、既読にした日時 (どれも JSON)
         for table in NAMED:
             self.db.execute('CREATE TABLE IF NOT EXISTS %s (path TEXT PRIMARY KEY, names TEXT)' % table)
         for table in NAMED:
@@ -872,12 +899,21 @@ class Store:
     def apply_scan(self, result, pages):
         """走査結果を記録に反映し、新しい一覧を返す。変わっていない本の表紙は使い回す。"""
         old = {os.path.normcase(b.path): b for b in self.load()}
+        before = dict(old)
+        pages_seen = {b.page for b in old.values()}
+        now = int(time.time())
         books, gone, new = [], [], []
         for b in result.books:
             prev = old.pop(os.path.normcase(b.path), None)
             if prev is None:
+                # 初めて並べる本棚(登録したばかりのフォルダ)の本は、全部が新着にならないよう更新日時にする
+                b.added, b.fresh = (now, 1) if b.page in pages_seen else (b.mtime, 0)
+                whole = before.get(os.path.normcase(b.file)) if b.kind == 'part' else None
+                if whole:       # 1冊だった書庫を分けた
+                    b.added, b.fresh = whole.added or b.added, whole.fresh
                 new.append(b)
             else:
+                b.added, b.fresh = prev.added or b.mtime, prev.fresh
                 if prev.path != b.path:     # 大文字と小文字だけ変わった
                     self._carry(prev, b)
                 if (prev.mtime, prev.size) == (b.mtime, b.size):
@@ -912,7 +948,7 @@ class Store:
             try:
                 self.db.execute('DELETE FROM books')
                 self.db.executemany('INSERT OR REPLACE INTO books (%s) VALUES (%s)' % (
-                                        _COLUMNS, ','.join('?' * 16)),
+                                        _COLUMNS, ','.join('?' * 18)),
                                     [b.row() for b in books])
                 self.db.execute('COMMIT')
             except BaseException:
@@ -942,11 +978,13 @@ class Store:
 
     def _carry(self, old, new):
         src, dst = old.path, new.path
+        if old.added:
+            new.added, new.fresh = old.added, old.fresh     # 場所が変わっただけの本は新着にしない
 
         def folder(path):
             return os.path.normcase(os.path.basename(os.path.dirname(path)))
         tables = {'crops': self.crops, 'covers': self.covers, 'details': self.details, 'tags': self.tags,
-                  'ratings': self.ratings, 'favorites': self.favorites, 'memos': self.memos}
+                  'ratings': self.ratings, 'favorites': self.favorites, 'memos': self.memos, 'reads': self.reads}
         if folder(old.file) == folder(new.file):      # 別のフォルダへ入れ直した本は、アプリ内の移動先よりそのフォルダに従う
             tables.update(moves=self.moves, places=self.places)
         with self.lock:
@@ -994,6 +1032,19 @@ class Store:
 
     def set_memo(self, book, text):
         self._set_names('memos', book.path, text.strip() or None)
+
+    def set_read(self, book, on, when=None):
+        """既読にする (on) か未読に戻す。既読にした日時を覚える。"""
+        self._set_names('reads', book.path, int(when or time.time()) if on else None)
+
+    def is_read(self, book):
+        return book.path in self.reads
+
+    def is_new(self, book, days=NEW_DAYS, now=None):
+        """新着か。走査で見つけてから days 日以内で、まだ開いて(既読にして)いない本。"""
+        if days <= 0 or not book.fresh or not book.added or book.path in self.reads:
+            return False
+        return (now or time.time()) - book.added < days * 86400
 
     def set_move(self, book, names):
         """アプリの中での置き場所を決める。names: 移す先の棚の names。None なら実際のフォルダどおり。"""
