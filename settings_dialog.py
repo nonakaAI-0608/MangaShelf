@@ -34,6 +34,7 @@ class Settings:
 
     def __init__(self, path):
         self.path = path
+        self.first = not os.path.exists(path)       # 初めての起動か
         self.values = copy.deepcopy(self.DEFAULTS)
         saved = {}
         try:

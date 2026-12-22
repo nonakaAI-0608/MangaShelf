@@ -23,10 +23,10 @@ from library import (FAILED, GROUPS, PENDING, READY, UNSORTED, Store, auto_detai
                      with_headings)
 from settings_dialog import Settings, SettingsDialog, ask_text, confirm
 from shelf_view import ALL_LINES, ShelfView
-from viewer import launch
+from viewer import find_neeview, launch
 
 APP_NAME = '漫画本棚'
-VERSION = '0.13.0'
+VERSION = '0.14.0'
 MAX_LINES = 10      # 段数スライダーの上限。その1つ右が「すべて」
 BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
@@ -148,6 +148,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.settings = Settings(os.path.join(data, 'settings.json'))
+        self.found_viewer = find_neeview() if self.settings.first else ''
+        if self.found_viewer:
+            self.settings.update(viewer=self.found_viewer)
         self.store = Store(data)
         self.books = []
         self.shelves = []           # 開いている本棚の棚
@@ -623,6 +626,8 @@ class MainWindow(QMainWindow):
                            'フォルダをこの画面に落としても追加できます。' % page['name'], True
             if len(self.settings['pages']) > 1:
                 text += '\n作品を1つずつ移すときは、元の本棚で棚の見出しを右クリックします。'
+            if self.found_viewer and self.settings['viewer'] == self.found_viewer:
+                text += '\n\nインストールされている NeeView が見つかったので、本は NeeView で開きます(「設定」→「ビューワー」で変更可)。'
         self.empty_text.setText(text)
         self.empty_button.setVisible(button)
         self.stack.setCurrentIndex(1)

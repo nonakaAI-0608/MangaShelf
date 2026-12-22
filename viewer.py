@@ -8,6 +8,7 @@ import json
 import os
 import struct
 import subprocess
+import winreg
 from ctypes import wintypes
 
 _user = ctypes.WinDLL('user32')
@@ -22,6 +23,7 @@ _ENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 _user.EnumWindows.argtypes = _ENUM, wintypes.LPARAM
 for _f in (_user.IsWindowVisible, _user.IsIconic, _user.SetForegroundWindow):
     _f.argtypes = (wintypes.HWND,)
+_user.AllowSetForegroundWindow.argtypes = (wintypes.DWORD,)
 _user.ShowWindow.argtypes = wintypes.HWND, ctypes.c_int
 _user.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
 _user.GetWindow.argtypes = wintypes.HWND, wintypes.UINT
@@ -40,22 +42,40 @@ def _process_path(pid):
         _kernel.CloseHandle(handle)
 
 
-def find_window(exe):
-    """exe が開いている画面を探し、(ウィンドウ, プロセス番号) を返す。"""
-    want, found, checked = os.path.normcase(os.path.abspath(exe)), [], {}
+def find_neeview():
+    """インストーラー版の NeeView.exe の場所。なければ空。インストーラーが残す登録情報を見るだけで、フォルダは探し回らない。"""
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):      # 45 以降はユーザーごと、44 以前は全員用
+        try:
+            with winreg.OpenKey(root, r'SOFTWARE\NeeLaboratory\NeeView', 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                folder = winreg.QueryValueEx(key, 'InstallDir')[0]
+        except OSError:
+            continue
+        exe = os.path.normpath(os.path.join(folder, 'NeeView.exe')) if isinstance(folder, str) and folder else ''
+        if os.path.isfile(exe):
+            return exe
+    return ''
+
+
+def find_window(exe, hidden=False):
+    """exe が開いている画面を探し、(ウィンドウ, プロセス番号) を返す。
+
+    hidden: 見えている画面がなければ、タスクトレイに入っているもの (ウィンドウは None) も返す。
+    """
+    want, found, checked, tray = os.path.normcase(os.path.abspath(exe)), [], {}, []
 
     def visit(hwnd, _):
         # 持ち主のない、題名つきの見えている窓だけがメイン画面
-        if _user.IsWindowVisible(hwnd) and not _user.GetWindow(hwnd, 4) and _user.GetWindowTextLengthW(hwnd):
+        visible = _user.IsWindowVisible(hwnd)
+        if (visible or hidden) and not _user.GetWindow(hwnd, 4) and _user.GetWindowTextLengthW(hwnd):
             pid = wintypes.DWORD()
             _user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if pid.value not in checked:
                 checked[pid.value] = os.path.normcase(_process_path(pid.value)) == want
             if checked[pid.value]:
-                found.append((hwnd, pid.value))
+                (found if visible else tray).append((hwnd if visible else None, pid.value))
         return True
     _user.EnumWindows(_ENUM(visit), 0)
-    return found[0] if found else None
+    return (found + tray)[0] if found or tray else None
 
 
 def major_version(exe):
@@ -86,11 +106,12 @@ def send_to_neeview(exe, path):
         return False
     major = major_version(exe)
     message = build_message(major, path)
-    window = find_window(exe) if message else None
+    window = find_window(exe, hidden=major >= 46) if message else None     # トレイに常駐できるのは 46 から
     if not window:
         return False
     hwnd, pid = window
     name = os.path.splitext(os.path.basename(exe))[0]
+    _user.AllowSetForegroundWindow(pid)     # トレイから戻った画面が、本棚の後ろに隠れないように
     try:
         with open(r'\\.\pipe\%s.p%d' % (name, pid), 'r+b' if major >= 46 else 'wb', buffering=0) as pipe:
             pipe.write(message)
@@ -98,6 +119,8 @@ def send_to_neeview(exe, path):
                 return False
     except OSError:
         return False
+    if hwnd is None:        # トレイからは NeeView が自分で画面を出す
+        return True
     if _user.IsIconic(hwnd):
         _user.ShowWindow(hwnd, 9)
     _user.SetForegroundWindow(hwnd)

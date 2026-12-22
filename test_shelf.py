@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [BASE, os.path.join(BASE, 'vendor')]
@@ -92,6 +93,25 @@ class Viewer(unittest.TestCase):
         self.assertEqual(json.loads(new[15:]), [path])
         self.assertIsNone(viewer.build_message(44, path))       # 確認していない版には送らない
         self.assertFalse(viewer.send_to_neeview(r'C:\other\viewer.exe', path))
+
+    def test_find_neeview(self):
+        """インストーラー版の NeeView の場所を、登録情報から読む。"""
+        import winreg
+        user, machine = winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, 'NeeView.exe')
+            with open(exe, 'wb'):
+                pass
+            for values, want in (({}, ''), ({user: tmp + os.sep}, exe), ({machine: tmp}, exe),
+                                 ({user: os.path.join(tmp, 'なし'), machine: tmp}, exe),    # 消した後に残った登録
+                                 ({user: ''}, ''), ({user: 5}, '')):
+                def open_key(root, *_):
+                    if root not in values:
+                        raise FileNotFoundError
+                    return mock.MagicMock(__enter__=lambda s: root)
+                with mock.patch.object(viewer.winreg, 'OpenKey', open_key), \
+                        mock.patch.object(viewer.winreg, 'QueryValueEx', lambda key, name: (values[key], 1)):
+                    self.assertEqual(viewer.find_neeview(), want)
 
 
 class Files(unittest.TestCase):
