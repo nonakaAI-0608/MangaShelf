@@ -18,15 +18,15 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 from cover_jobs import CoverJobs, InsideJobs, NovelJobs
 from library import (FAILED, GROUPS, PENDING, READY, UNSORTED, Store, auto_details, build_shelves, build_single_shelves,
-                     clean_author, clean_publisher, fold, folder_names, is_under, new_page, order_ids, page_bases, rename_shelf,
-                     by_added, child_key, folder_place, renamed, scan, set_credits, shelf_key, split_tag, top_key,
+                     clean_author, clean_publisher, fold, folder_names, is_under, new_page, order_ids, page_bases, level_keys, rename_shelf,
+                     by_added, child_key, folder_place, renamed, scan, set_credits, shelf_key, split_tag, subs_key, top_key,
                      with_headings)
 from settings_dialog import Settings, SettingsDialog, ask_text, confirm
 from shelf_view import ALL_LINES, ShelfView
 from viewer import find_neeview, launch
 
 APP_NAME = '漫画本棚'
-VERSION = '0.14.0'
+VERSION = '0.15.0'
 MAX_LINES = 10      # 段数スライダーの上限。その1つ右が「すべて」
 BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
@@ -74,6 +74,9 @@ QTabBar::tab { background: #2b211b; color: #b9a28a; padding: 6px 18px; margin-ri
     border-top-left-radius: 6px; border-top-right-radius: 6px; }
 QTabBar::tab:selected { background: #8d6440; color: #fff6e9; }
 QTabBar::tab:hover:!selected { background: #3b2e24; }
+QTabBar::scroller { width: 56px; }
+QTabBar QToolButton { padding: 0; margin: 2px 1px; border-color: #8d6440; }
+QTabBar QToolButton:disabled { background: #2b211b; border-color: #3b2e24; color: #6f5d4d; }
 QTreeWidget::item { padding: 3px 4px; }
 QTreeWidget::item:selected { background: #5a432f; color: #fff4e2; }
 QHeaderView::section { background: #3b2e24; border: none; border-right: 1px solid #55422f; padding: 6px; }
@@ -141,6 +144,19 @@ class Scanner(QObject):
         except Exception:
             traceback.print_exc()
             self.done.emit(None, [])
+
+
+class TabBar(QTabBar):
+    """タブが入りきらないときに出る、左右に送るボタンを見やすくする。"""
+
+    def tabLayoutChange(self):      # Qt はタブを並べ直すたびに標準の小さな矢印へ戻す
+        super().tabLayoutChange()
+        for button in self.findChildren(QToolButton, options=Qt.FindDirectChildrenOnly):
+            if button.arrowType() != Qt.NoArrow:
+                left = button.arrowType() == Qt.LeftArrow
+                button.setArrowType(Qt.NoArrow)
+                button.setText('◀' if left else '▶')
+                button.setToolTip('隠れている%sの本棚のタブを表示' % ('左' if left else '右'))
 
 
 class MainWindow(QMainWindow):
@@ -229,7 +245,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.publisher)
         second = QHBoxLayout()
         second.setContentsMargins(12, 0, 12, 0)
-        self.tabs = QTabBar(drawBase=False, expanding=False)
+        self.tabs = TabBar(drawBase=False, expanding=False)
         self.tabs.currentChanged.connect(self._page_changed)
         self.tabs.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         second.addWidget(self.tabs)
@@ -949,8 +965,12 @@ class MainWindow(QMainWindow):
             menu.addAction('この棚の本をすべて選ぶ', lambda: self.view.select_all(shown))
         if shelf.single or shelf.heading:
             menu.addSeparator()
-            if not shelf.heading:
+            middle = shelf.names[:2] if len(shelf.names) > 1 else None       # この子棚か、この孫棚のある子棚
+            if self._full(shelf).books:
                 menu.addAction('この棚の本を並び替え…', lambda: self._order_books(shelf))
+            if middle and any(s.above_key == (shelf.above_key or shelf.key) for s in self.shelves):
+                menu.addAction('「%s」の中の孫棚を並び替え…' % middle[1][1].replace('&', '&&'),
+                               lambda: self._order_subs(shelf))
             if shelf.heading or shelf.parent:
                 menu.addAction('「%s」の中の棚を並び替え…' % (shelf.parent or shelf.name).replace('&', '&&'),
                                lambda: self._order_children(shelf))
@@ -960,9 +980,12 @@ class MainWindow(QMainWindow):
             if shelf.names:
                 menu.addAction('「%s」の中に子棚を作る…' % shelf.names[0][1].replace('&', '&&'),
                                lambda: self._make_shelf('子棚', shelf.names[:1]))
+            if middle:
+                menu.addAction('「%s」の中に孫棚を作る…' % middle[1][1].replace('&', '&&'),
+                               lambda: self._make_shelf('孫棚', middle))
             menu.addAction('親棚を作る…', lambda: self._make_shelf('親棚', []))
             if shelf.names and (shelf.heading or not shelf.parent or len(shelf.names) > 1):     # 「分類なし」以外
-                menu.addAction('%sの名前を変える…' % ('子棚' if len(shelf.names) > 1 else '親棚'),
+                menu.addAction('%sの名前を変える…' % self._kind(shelf.names),
                                lambda: self._rename_shelf(shelf))
                 if any(k in self.settings['renames'] for k in self._folder_names_of(shelf)):
                     menu.addAction('フォルダの名前に戻す', lambda: self._reset_name(shelf))
@@ -1183,6 +1206,15 @@ class MainWindow(QMainWindow):
         if entry not in self.settings['made']:
             self.settings.update(made=self.settings['made'] + [entry])
 
+    @staticmethod
+    def _kind(names):
+        return ('親棚', '子棚', '孫棚')[len(names) - 1]
+
+    def _family(self, shelf):
+        """その棚と、中の棚。見出しなら中の子棚と孫棚、子棚なら孫棚も含める (同人誌モード)。"""
+        return [s for s in self.shelves if s.key == shelf.key or s.above_key == shelf.key or
+                shelf.heading and s.parent_key == shelf.key]
+
     def _is_made(self, shelf):
         return [self._page()['id'], [list(n) for n in shelf.names]] in self.settings['made']
 
@@ -1199,7 +1231,7 @@ class MainWindow(QMainWindow):
         from move_dialog import ask_shelf_name
         old = [list(n) for n in shelf.names]
         kana, name = old[-1]
-        names = ask_shelf_name(self, '子棚' if len(old) > 1 else '親棚', old[:-1], ('[%s]' % kana if kana else '') + name)
+        names = ask_shelf_name(self, self._kind(old), old[:-1], ('[%s]' % kana if kana else '') + name)
         if not names or [list(n) for n in names] == old:
             return
         page_id, pick = self._page()['id'], 0 if len(old) > 1 else 1
@@ -1254,14 +1286,14 @@ class MainWindow(QMainWindow):
         self._show_page()
 
     def _remove_shelf(self, shelf):
-        books = [b for b in self._full(shelf).books if b.path in self.store.moves]
+        books = [b for s in self._family(shelf) for b in s.books if b.path in self.store.moves]
         if books and not confirm(self, '「%s」の棚をなくしますか?\n移してあった %d冊は、実際のフォルダの棚へ戻ります。'
                                  'ファイルは消えません。' % (shelf.name, len(books)), '棚をなくす'):
             return
         for b in books:
             self.store.set_move(b, None)
-        entry = [self._page()['id'], [list(n) for n in shelf.names]]
-        self.settings.update(made=[m for m in self.settings['made'] if m != entry])
+        page_id, names = self._page()['id'], [list(n) for n in shelf.names]
+        self.settings.update(made=[m for m in self.settings['made'] if m[0] != page_id or m[1][:len(names)] != names])
         self._show_page()
 
     def _order(self, key, title, items):
@@ -1285,8 +1317,13 @@ class MainWindow(QMainWindow):
     def _order_children(self, shelf):
         parent_key = shelf.parent_key or shelf.key
         self._order(parent_key, shelf.parent or shelf.name, [
-            (s.key, '%s  (%d冊)' % (s.name, len(s.books)), None) for s in self.shelves
-            if s.parent_key == parent_key])
+            (s.key, '%s  (%d冊)' % (s.name, sum(len(x.books) for x in self._family(s))), None) for s in self.shelves
+            if s.parent_key == parent_key and not s.above_key])
+
+    def _order_subs(self, shelf):
+        key = shelf.above_key or shelf.key
+        self._order(subs_key(key), shelf.above or shelf.name, [
+            (s.key, '%s  (%d冊)' % (s.name, len(s.books)), None) for s in self.shelves if s.above_key == key])
 
     def _order_parents(self):
         names = {s.parent_key: s.parent or s.name for s in self.shelves}
@@ -1324,11 +1361,20 @@ class MainWindow(QMainWindow):
     def _places(self, shelf):
         """棚の実際の場所。作品フォルダがなければ本そのもの。"""
         full = self._full(shelf)
-        if shelf.heading:       # 親棚のフォルダごと。ただし、中の本が別の親棚へ移されていれば子棚ごと
-            inside = [s for s in self.shelves if s.parent_key == shelf.key]
-            others = [b.path for s in self.shelves if s.parent_key != shelf.key for b in s.books]
-            places = [x for s in inside for x in s.places]
-            folders = {os.path.dirname(x) for x in places if x not in self.store.moves}
+        family = self._family(shelf)
+        if shelf.heading or full.single and len(family) > 1:
+            # 親棚か子棚のフォルダごと。ただし、中の本が別の棚へ移されていれば、中の棚ごと
+            others = [b.path for s in self.shelves if s not in family for b in s.books]
+            places, folders = [x for s in family for x in s.places], set()
+            for s in family:
+                paths = {b.path for b in s.books} | {b.file for b in s.books}
+                for x in s.places:
+                    if x not in paths:      # 棚のフォルダ。孫棚から親棚へは2つ上がる
+                        for _ in range(len(s.names) - len(shelf.names)):
+                            x = os.path.dirname(x)
+                        folders.add(x)
+                    elif shelf.heading and x not in self.store.moves:
+                        folders.add(os.path.dirname(x))
             folders = {f for f in folders if not any(is_under(p, f) for p in others)}
             folders = {f for f in folders if not any(is_under(f, g) for g in folders)}
             return sorted(folders | {x for x in places if not any(is_under(x, f) for f in folders)})
@@ -1378,10 +1424,10 @@ class MainWindow(QMainWindow):
             self.settings.update(pages=pages)
             self.rescan()
             return
-        moving = [s for s in self.shelves if s.key == shelf.key or shelf.heading and s.parent_key == shelf.key]
+        moving = self._family(shelf)
         bases, renames = page_bases(target), dict(self.settings['renames'])
         # 変えた棚の名前も移す。ただし、移す先に元からある同じ名前のフォルダには付けない
-        taken = {k for b in self.books if b.page == page_id for k in shelf_key(page_id, folder_names(b, bases)[0])}
+        taken = {k for b in self.books if b.page == page_id for k in level_keys(page_id, folder_names(b, bases)[0])}
         for b in (b for s in moving for b in s.books if b.path not in self.store.moves):
             real, to = folder_names(b, page_bases(self._page()))[0], folder_names(b, bases)[0]
             shown = renamed(source, real, self.settings['renames'])
@@ -1391,7 +1437,7 @@ class MainWindow(QMainWindow):
                 if list(shown[-i]) != list(real[-i]) and key not in taken:
                     renames[key] = list(shown[-i])
         self.settings.update(renames=renames)
-        if shelf.heading or any(b.path in places for s in moving for b in s.books):
+        if shelf.heading or len(moving) > 1 and len(places) > 1 or any(b.path in places for s in moving for b in s.books):
             # フォルダの一部だけを移すと、移した先で棚が分かれてしまう。今の棚の名前を覚えて、同じ形に並べる
             for s in moving:
                 for b in s.books if s.names else ():

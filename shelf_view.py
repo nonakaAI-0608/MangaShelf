@@ -195,17 +195,17 @@ class ShelfView(QAbstractScrollArea):
 
     def _relayout(self):
         """棚ごとの段数と位置を決める。1段で収まる作品は1段のまま。"""
-        fit = max(1, (self.viewport().width() - MARGIN * 2 + self.spacing) // self.step)
         y, rows = 0, []
-        for s in self.shelves:
+        for row, s in enumerate(self.shelves):
+            fit = max(1, (self.viewport().width() - self._left(row) - MARGIN + self.spacing) // self.step)
             limit = self.shelf_lines.get(s.key, self.lines)
             n = len(s.books)
             need = max(1, -(-n // fit))     # 作ったばかりで空の棚も、1段ぶん見せる
             lines = need if limit == ALL_LINES else min(need, limit)
             per_line = fit if lines == need else -(-n // lines)
-            if s.parent and s.parent_key in self.collapsed:
-                height = 0          # 最小化した親棚の中
-            elif s.heading or s.key in self.collapsed:
+            if s.parent and s.parent_key in self.collapsed or s.above_key in self.collapsed:
+                height = 0          # 最小化した親棚か子棚の中
+            elif s.heading or s.key in self.collapsed or s.subs and not n:      # 孫棚だけの子棚は見出しだけ
                 height = self.header + 4
             else:
                 height = self.header + lines * self.line_h - LINE_GAP + GAP
@@ -235,16 +235,27 @@ class ShelfView(QAbstractScrollArea):
     def _is_open(self, row):
         """本が並んで見える棚か。"""
         s = self.shelves[row]
-        return not s.heading and s.key not in self.collapsed and self.layout_rows[row][1] > 0
+        return not s.heading and s.key not in self.collapsed and self.layout_rows[row][1] > 0 and \
+            bool(s.books or not s.subs)
 
     def _indent(self, row):
-        return INDENT if self.shelves[row].parent else 0
+        s = self.shelves[row]
+        return INDENT * 2 if s.above_key else INDENT if s.parent else 0
+
+    def _left(self, row):
+        """1冊目の左端。孫棚は、子棚の中だと分かるように表紙半冊分 (背表紙なら見出しに合わせた幅) 右から並べる。"""
+        if not self.shelves[row].above_key:
+            return MARGIN
+        return MARGIN + (INDENT * 2 if self.spines else self.step // 2)
+
+    def _title_px(self, row):
+        return self._px(14 if self.shelves[row].above_key else 17)
 
     def _max_offset(self, row):
         if not self._is_open(row):
             return 0
         per_line = self.layout_rows[row][3]
-        return max(0, MARGIN * 2 + per_line * self.step - self.spacing - self.viewport().width())
+        return max(0, self._left(row) + MARGIN + per_line * self.step - self.spacing - self.viewport().width())
 
     def _offset(self, row):
         return min(self.offsets.get(self.shelves[row].key, 0), self._max_offset(row))
@@ -254,7 +265,7 @@ class ShelfView(QAbstractScrollArea):
 
     def _book_rect(self, row, i):
         line, col = divmod(i, self.layout_rows[row][3])
-        return QRectF(MARGIN + col * self.step - self._offset(row),
+        return QRectF(self._left(row) + col * self.step - self._offset(row),
                       self._top(row) + self.header + line * self.line_h, self.cell_w, self.cell_h)
 
     def _row_at(self, y):
@@ -268,7 +279,7 @@ class ShelfView(QAbstractScrollArea):
             return None
         _, _, lines, per_line = self.layout_rows[row]
         line = int((pos.y() - self._top(row) - self.header) // self.line_h)
-        col = int((pos.x() + self._offset(row) - MARGIN) // self.step)
+        col = int((pos.x() + self._offset(row) - self._left(row)) // self.step)
         i = line * per_line + col
         if 0 <= line < lines and 0 <= col < per_line and i < len(self.shelves[row].books):
             slack = self.spacing if self.spines else 0      # 背表紙は細いので、すき間も本の一部とみなす
@@ -281,13 +292,14 @@ class ShelfView(QAbstractScrollArea):
         s = self.shelves[row]
         width = self.viewport().width()
         limit = self._max_offset(row)
-        texts = ('%d棚' % s.heading, '%d冊' % s.total) if s.heading else ('%d冊' % len(s.books), s.publisher, s.author)
+        texts = ('%d棚' % s.heading, '%d冊' % s.total) if s.heading else (
+            '%d棚' % s.subs if s.subs else '', '%d冊' % (s.total if s.subs else len(s.books)), s.publisher, s.author)
         page = '' if s.parent else self.page_names.get(s.page_id)
         note, note_w = fit_text('   '.join(filter(None, ('【%s】' % page if page else '',) + texts)),
                                 13, False, max(260, min(460, int(width * 0.4))))
         left = TITLE_X + self._indent(row)
         room = width - MARGIN - left - note_w - 12 - (200 if limit else 0)
-        name, name_w = fit_text(s.name, self._px(17), True, max(60, room))
+        name, name_w = fit_text(s.name, self._title_px(row), True, max(60, room))
         track = None
         if limit:
             x = left + name_w + 12 + note_w + 28
@@ -414,7 +426,7 @@ class ShelfView(QAbstractScrollArea):
         row = next((i for i, s in enumerate(self.shelves) if s.key == key), None)
         if row is None:
             return
-        self.relayout(lambda: self.collapsed.difference_update({key, self.shelves[row].parent_key}))
+        self.relayout(lambda: self.collapsed.difference_update({key, self.shelves[row].parent_key, self.shelves[row].above_key}))
         bar, (top, height) = self.verticalScrollBar(), self.layout_rows[row][:2]
         bar.setValue(max(min(bar.value(), top), top + height - self.viewport().height()))
 
@@ -489,11 +501,11 @@ class ShelfView(QAbstractScrollArea):
             self._paint_header(p, row)
             if not self._is_open(row):
                 continue
-            offset = self._offset(row)
+            offset, left = self._offset(row), self._left(row)
             books = self.shelves[row].books
             _, _, lines, per_line = self.layout_rows[row]
-            lo = max(0, int((offset - MARGIN) // self.step))
-            hi = min(per_line - 1, int((offset + width - MARGIN) // self.step))
+            lo = max(0, int((offset - left) // self.step))
+            hi = min(per_line - 1, int((offset + width - left) // self.step))
             for line in range(lines):
                 y = self._top(row) + self.header + line * self.line_h
                 if y >= height or y + self.line_h < 0:
@@ -502,7 +514,7 @@ class ShelfView(QAbstractScrollArea):
                 if not books:
                     p.setFont(ui_font(13)[0])
                     p.setPen(MUTED)
-                    p.drawText(QRectF(TITLE_X + self._indent(row), y, width, self.cell_h), Qt.AlignVCenter,
+                    p.drawText(QRectF(max(TITLE_X + self._indent(row), left), y, width, self.cell_h), Qt.AlignVCenter,
                                '空の棚です。本を長押しして、ここへ引っぱると入ります。')
                 for i in range(line * per_line + lo, min(len(books), line * per_line + hi + 1)):
                     book = books[i]
@@ -534,6 +546,8 @@ class ShelfView(QAbstractScrollArea):
         if s.heading:
             p.fillRect(QRectF(0, y + 1, self.viewport().width(), self.header), QColor('#46342a'))
             p.fillRect(QRectF(0, y + 1, 5, self.header), ACCENT)
+        elif s.above_key and is_open:       # 孫棚。左に細い線を引いて、子棚の中だと分かるようにする
+            p.fillRect(QRectF(MARGIN + INDENT + 6, y + 4, 2, self.header - 10), QColor('#7d624a'))
         elif not is_open:
             p.fillRect(QRectF(0, y, self.viewport().width(), self.header), QColor(255, 255, 255, 10))
         c = QPointF(MARGIN + 7 + indent, y + self.header / 2 - 2)
@@ -541,7 +555,7 @@ class ShelfView(QAbstractScrollArea):
         triangle = QPainterPath()
         triangle.addPolygon(QPolygonF([c + QPointF(*q) for q in points]))
         p.fillPath(triangle, ACCENT if self.hover_row == row else MUTED)
-        p.setFont(ui_font(self._px(17), True)[0])
+        p.setFont(ui_font(self._title_px(row), True)[0])
         p.setPen(TITLE)
         p.drawText(QRectF(TITLE_X + indent, y, name_w + 4, self.header - 4), Qt.AlignVCenter | Qt.AlignLeft, name)
         p.setFont(ui_font(13)[0])
@@ -793,7 +807,7 @@ class ShelfView(QAbstractScrollArea):
                 p.drawRoundedRect(QRectF(4, self._top(row) + 2, self.viewport().width() - 8, height - 4), 5, 5)
             else:
                 line, col = place
-                x = MARGIN + col * self.step - self._offset(row) - self.spacing / 2
+                x = self._left(row) + col * self.step - self._offset(row) - self.spacing / 2
                 y = self._top(row) + self.header + line * self.line_h
                 p.setBrush(ACCENT)
                 p.drawRoundedRect(QRectF(x - 2, y - 5, 4, self.cell_h + 8), 2, 2)
@@ -889,7 +903,7 @@ class ShelfView(QAbstractScrollArea):
         _, _, lines, per_line = self.layout_rows[row]
         line = max(0, min(int(y // self.line_h), lines - 1))
         count = max(0, min(per_line, len(self.shelves[row].books) - line * per_line))
-        col = round((pos.x() + self._offset(row) - MARGIN + self.spacing / 2) / self.step)
+        col = round((pos.x() + self._offset(row) - self._left(row) + self.spacing / 2) / self.step)
         return row, (line, max(0, min(col, count)))
 
     def _edge_scroll(self):
@@ -960,7 +974,7 @@ class ShelfView(QAbstractScrollArea):
 
     def _page(self, row, side):
         """送りボタン: 見えている冊数ぶん、なめらかに動かす。"""
-        count = max(1, (self.viewport().width() - MARGIN * 2) // self.step - 1)
+        count = max(1, (self.viewport().width() - self._left(row) - MARGIN) // self.step - 1)
         target = self._offset(row) + side * count * self.step
         key = self.shelves[row].key
         self.anim = QVariantAnimation(self, duration=220)
@@ -1189,7 +1203,7 @@ class ShelfView(QAbstractScrollArea):
         elif bottom > bar.value() + height:
             bar.setValue(bottom - height)
         x, offset = col * self.step, self._offset(row)
-        right = x + self.cell_w + MARGIN * 2 - self.viewport().width()
+        right = x + self.cell_w + self._left(row) + MARGIN - self.viewport().width()
         if x < offset or right > offset:
             self._set_offset(row, x if x < offset else right)
         self.viewport().update()

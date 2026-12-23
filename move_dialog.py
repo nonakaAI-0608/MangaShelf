@@ -31,8 +31,8 @@ class MoveDialog(QDialog):
             if s.parent:
                 if s.parent_key not in parents:
                     parents[s.parent_key] = self._item(self.tree, s.parent, s.names[:1])
-                if len(s.names) > 1:
-                    self._item(parents[s.parent_key], '%s  (%d冊)' % (s.name, len(s.books)), s.names)
+                if len(s.names) > 1:        # 孫棚は子棚の後に来る
+                    parents[s.key] = self._item(parents[s.above_key or s.parent_key], '%s  (%d冊)' % (s.name, len(s.books)), s.names)
             else:
                 parents[s.key] = self._item(self.tree, '%s  (%d冊)' % (s.name, len(s.books)), s.names)
         self.tree.expandAll()
@@ -43,7 +43,10 @@ class MoveDialog(QDialog):
         self.new_child = QPushButton('この中に子棚を作る…', autoDefault=False)
         self.new_child.clicked.connect(lambda: self._create(self._selected()[:1], '子棚'))
         row.addWidget(self.new_child)
+        self.new_sub = QPushButton('この中に孫棚を作る…', autoDefault=False, visible=new_parent)
+        self.new_sub.clicked.connect(lambda: self._create(self._selected()[:2], '孫棚'))
         if new_parent:
+            row.addWidget(self.new_sub)
             button = QPushButton('親棚を作る…', autoDefault=False)
             button.clicked.connect(lambda: self._create([], '親棚'))
             row.addWidget(button)
@@ -72,16 +75,20 @@ class MoveDialog(QDialog):
         names = self._selected()
         self.ok.setEnabled(names is not None and names != list(map(tuple, self.here)))
         self.new_child.setEnabled(bool(names))
+        self.new_sub.setEnabled(bool(names) and len(names) > 1)
 
     def _filter(self, text):
         words = fold(text).split()
+
+        def show(item, above):
+            """自分か、上か下の棚が言葉に合えば出す。"""
+            text = above + fold(item.text(0))
+            below = [show(item.child(n), text) for n in range(item.childCount())]
+            found = all(w in text for w in words) or any(below)
+            item.setHidden(not found)
+            return found
         for i in range(self.tree.topLevelItemCount()):
-            top = self.tree.topLevelItem(i)
-            children = [top.child(n) for n in range(top.childCount())]
-            all_of = all(w in fold(top.text(0)) for w in words)
-            for c in children:
-                c.setHidden(not all_of and not all(w in fold(top.text(0) + c.text(0)) for w in words))
-            top.setHidden(not all_of and all(c.isHidden() for c in children))
+            show(self.tree.topLevelItem(i), '')
         self._update()
 
     def _choose(self):
@@ -96,8 +103,8 @@ class MoveDialog(QDialog):
 
 
 def ask_shelf_name(parent, kind, above, now=''):
-    """新しい棚の names。above: 子棚なら親棚の names。やめたら None。"""
-    note = '「%s」の中の子棚の名前' % above[0][1] if above else \
+    """新しい棚の names。above: 子棚なら親棚、孫棚なら子棚の names。やめたら None。"""
+    note = '「%s」の中の%sの名前' % (above[-1][1], kind) if above else \
         '親棚の名前 (「[あ]作品名」のように書くと、五十音順の位置を決められます)'
     if now:
         note += '\nこのアプリでの表示だけを変えます。フォルダの名前は変わりません。'
