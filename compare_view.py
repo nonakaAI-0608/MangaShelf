@@ -1,12 +1,16 @@
-"""重複した本を左右に並べ、同じページを同時にめくって見比べる画面。本は読み取るだけ。"""
+"""重複した本を左右に並べ、同じページを同時にめくって見比べる画面。
+
+1冊ずつ大きく出し、同じページのまま切り替えることもできる。本は読み取るだけで、消すときは trash に任せる。
+"""
 import base64
+import ctypes
 import json
 import os
 import subprocess
 import threading
 from collections import OrderedDict
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QSignalBlocker, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, QSignalBlocker, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
@@ -179,6 +183,8 @@ class PageView(QWidget):
         steps = self.window_.wheel_steps(event.angleDelta().y())
         if steps and event.modifiers() & Qt.ControlModifier:
             self.zoom_at(event.position(), steps)
+        elif steps and self.window_.solo is not None:
+            self.window_.switch(-steps)
         elif steps:
             self.window_.turn(-steps)
         event.accept()
@@ -222,6 +228,7 @@ class Pane:
     def __init__(self, book):
         self.book = book
         self.shift = 0          # 先頭の本と比べて何枚ずらすか
+        self.shifts = []        # 「−1」「+1」のボタン。先頭の本にはない
         self.count = None       # 枚数。調べ終わるまで None
         self.note = ''          # 読めない理由など
         self.pages = OrderedDict()      # 何枚目か -> (QImage か None, 裏方の返事)
@@ -237,6 +244,8 @@ class CompareWindow(QDialog):
         self.zoom, self.center = 1, (0.5, 0.5)
         self.page = 0           # 先頭の本の何枚目か
         self.wheel = 0
+        self.solo = None        # 1冊だけ大きく出しているなら、何冊目か
+        self.was_max, self.normal = False, None     # 大きく出す前に最大化していたか、最大化を解いたときの位置
         self.waiting = self.failed = 0  # ずれ合わせの、返事待ちの数と見つからなかった数
         self.panes = [Pane(b) for b in books[:MAX_PANES]]
 
@@ -244,7 +253,9 @@ class CompareWindow(QDialog):
         row = QHBoxLayout()
         row.setSpacing(6)
         for i, pane in enumerate(self.panes):
-            row.addLayout(self._pane_ui(i, pane), 1)
+            pane.box = QWidget()
+            pane.box.setLayout(self._pane_ui(i, pane))
+            row.addWidget(pane.box, 1)
         layout.addLayout(row, 1)
         bottom = QHBoxLayout()
         bottom.addWidget(self._button('前のページ', lambda: self.turn(-1)))
@@ -256,15 +267,23 @@ class CompareWindow(QDialog):
         self.align_button = self._button('今のページで合わせ直す', lambda: self.align([self.page]))
         self.align_button.setToolTip('左端の本の今のページと同じ絵を、ほかの本から探して合わせます')
         bottom.addWidget(self.align_button)
+        self.solo_button = self._button('1冊ずつ大きく表示', lambda: self.set_solo(0 if self.solo is None else None))
+        self.solo_button.setToolTip('画面いっぱいに1冊だけ出し、同じページのまま別の本へ切り替えます (F)')
+        bottom.addWidget(self.solo_button)
         layout.addLayout(bottom)
         self.message = QLabel(objectName='note')
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
+        self.solo_help = 'ホイール・← →: 同じページのまま別の本へ切り替え　　↑ ↓・PageUp / PageDown: めくる　　' \
+                         'Ctrl+ホイール・ダブルクリック: 拡大(切り替えても同じ場所)　　Esc: 並べた表示に戻る'
         self.help = 'ホイール・← →: めくる　　Ctrl+ホイール・ダブルクリック: 拡大(全部の本が同じ場所を拡大)　　' \
                     '引っぱる: 拡大中の移動　　「−1」「+1」: その本だけずらす'
-        self.message.setText(self.help)
-        for keys, action in ((('Right', 'PgDown', 'Space'), lambda: self.turn(1)),
-                             (('Left', 'PgUp', 'Backspace'), lambda: self.turn(-1)),
+        self._update_state()
+        for keys, action in ((('Right',), lambda: self.turn(1) if self.solo is None else self.switch(1)),
+                             (('Left',), lambda: self.turn(-1) if self.solo is None else self.switch(-1)),
+                             (('Down', 'PgDown', 'Space'), lambda: self.turn(1)),
+                             (('Up', 'PgUp', 'Backspace'), lambda: self.turn(-1)),
+                             (('F',), lambda: self.set_solo(0 if self.solo is None else None)),
                              (('Home',), lambda: self.go(self.slider.minimum())),
                              (('End',), lambda: self.go(self.slider.maximum()))):
             for key in keys:
@@ -282,27 +301,110 @@ class CompareWindow(QDialog):
         box = QVBoxLayout()
         book = pane.book
         path = book.path.rstrip(os.sep)
-        name = QLabel('%s\n%s' % (os.path.basename(os.path.dirname(path)), os.path.basename(path)))
+        pane.title = '%s\n%s' % (os.path.basename(os.path.dirname(path)), os.path.basename(path))
+        pane.name = name = QLabel(pane.title)
         name.setToolTip(path)
         name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        box.addWidget(name)
+        head = QHBoxLayout()        # 下のボタンの数をどの本も同じにして、絵の幅をそろえる
+        head.addWidget(name, 1)
+        if i:
+            pane.shifts = [self._button('−1', lambda: self.move_pane(pane, -1)),
+                           self._button('+1', lambda: self.move_pane(pane, 1))]
+            for b in pane.shifts:
+                head.addWidget(b)
+        box.addLayout(head)
         pane.view = PageView(self)
         box.addWidget(pane.view, 1)
         pane.info = QLabel('')
         pane.info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         box.addWidget(pane.info)
         line = QHBoxLayout()
-        if i:
-            line.addWidget(self._button('−1', lambda: self.move_pane(pane, -1)))
-            line.addWidget(self._button('+1', lambda: self.move_pane(pane, 1)))
         line.addStretch()
-        line.addWidget(self._button('エクスプローラーで表示',
-                                    lambda: subprocess.Popen('explorer /select,"%s"' % path)))
+        pane.big = self._button('大きく表示', lambda: self.set_solo(self.panes.index(pane)))
+        line.addWidget(pane.big)
+        pane.trash = self._button('ごみ箱へ移す…', lambda: self._trash(pane))
+        line.addWidget(pane.trash)
+        show = self._button('場所を表示', lambda: subprocess.Popen('explorer /select,"%s"' % path))
+        show.setToolTip('エクスプローラーで表示します')
+        line.addWidget(show)
         box.addLayout(line)
         pane.loader.listed.connect(lambda reply: self._listed(pane, reply))
         pane.loader.loaded.connect(lambda index, image, reply: self._loaded(pane, index, image, reply))
         pane.loader.matched.connect(lambda reply: self._matched(pane, reply))
         return box
+
+    # ---- 1冊ずつ大きく ----
+    def set_solo(self, index):
+        """index 冊目だけを画面いっぱいに出す。None なら並べた表示に戻す。"""
+        if index is not None and len(self.panes) < 2 or index == self.solo:
+            return
+        entering, leaving = self.solo is None, index is None
+        # 位置を決めた印。無いと Qt が表示を切り替えるたびに、親の「重複を見比べる」の中央 (別のモニターのこともある) へ置き直す
+        self.setAttribute(Qt.WA_Moved)
+        self.solo, self.wheel = index, 0
+        self.setUpdatesEnabled(False)       # 切り替わる途中の並びを見せない
+        self._update_state()
+        if entering:
+            self.was_max, self.normal = self.isMaximized(), self.normalGeometry()
+            if self.was_max:            # 最大化のまま全画面にすると、戻したときに窓の大きさが元のままになる
+                self.showNormal()
+            self.showFullScreen()
+        elif leaving:
+            self.showNormal()
+            if self.was_max:            # 最大化を解いたときの位置も、元のとおりにしておく
+                self.setGeometry(self.normal)
+                # Qt 6.8 の showMaximized は、ここでは窓を広げない。タイトルバーの最大化と同じ命令を使う
+                ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(self.winId())), 3)
+        self.layout().activate()
+        self.setUpdatesEnabled(True)
+
+    def switch(self, step):
+        self.set_solo((self.solo + step) % len(self.panes))
+
+    def _update_state(self):
+        """冊数と表示のしかたに合わせて、出すものと文字をそろえる。"""
+        solo, many = self.solo is not None, len(self.panes) > 1
+        for i, p in enumerate(self.panes):
+            p.box.setVisible(not solo or i == self.solo)
+            p.name.setText('【%d / %d冊目】 ' % (i + 1, len(self.panes)) + p.title if solo else p.title)
+            p.big.setVisible(not solo and many)
+            p.trash.setEnabled(many and p.book.kind not in ('part', 'tree'))
+            p.trash.setToolTip('' if p.trash.isEnabled() else '最後の1冊なので消せません' if not many else
+                               '展開したフォルダは、ここからは消せません' if p.book.kind == 'tree' else
+                               '1つの書庫に何巻も入っている本なので、この巻だけは消せません')
+        self.solo_button.setText('並べた表示に戻る' if solo else '1冊ずつ大きく表示')
+        self.solo_button.setEnabled(many)
+        self.align_button.setEnabled(many and self.waiting <= 0)
+        if self.waiting <= 0:
+            self.message.setText('残った本です。Esc で閉じます。' if not many else self.solo_help if solo else self.help)
+
+    def _trash(self, pane):
+        import trash
+        warning = '同じ絵のページが見つかっていない組です。中身の違う本かもしれません。' if self.failed else ''
+        others = [p.book for p in self.panes if p is not pane]
+        if trash.ask_and_move(self, self.main, pane.book, others, warning):
+            self._remove(pane)
+
+    def _remove(self, pane):
+        """消した本を画面から外す。先頭の本が消えたら、次の本をずれの基準にする。"""
+        index = self.panes.index(pane)
+        self.panes.remove(pane)
+        pane.loader.close()
+        pane.box.hide()
+        base = self.panes[0].shift
+        self.page += base
+        for p in self.panes:
+            p.shift -= base
+        for b in self.panes[0].shifts:
+            b.hide()
+        self.waiting = 0
+        if self.solo is not None and len(self.panes) < 2:
+            self.set_solo(None)
+        elif self.solo is not None:
+            self.solo = min(index, len(self.panes) - 1)
+        self._update_state()
+        self._set_range()
+        self._show()
 
     # ---- ページ ----
     def _listed(self, pane, reply):
@@ -404,6 +506,8 @@ class CompareWindow(QDialog):
             p.loader.match({'left': first.loader.book, 'samples': samples, 'shift': p.shift})
 
     def _matched(self, pane, reply):
+        if self.waiting <= 0:
+            return              # 待っている間に、比べる本が減った
         self.waiting -= 1
         if reply.get('shift') is None:
             self.failed += 1
@@ -412,10 +516,10 @@ class CompareWindow(QDialog):
             self._set_range()
             self._show()
         if self.waiting <= 0:
-            self.align_button.setEnabled(True)
+            self._update_state()
             self.message.setText('同じ絵のページが見つかりません。中身の違う本か、片方だけ見開き2ページで1枚の本かもしれません。削除する前に確かめてください。'
                                  '同じ本なら「−1」「+1」でずらすか、別のページで「今のページで合わせ直す」を押してください。'
-                                 if self.failed else self.help)
+                                 if self.failed else self.message.text())
 
     def closeEvent(self, event):
         for p in self.panes:
@@ -424,4 +528,7 @@ class CompareWindow(QDialog):
         self.deleteLater()
 
     def reject(self):       # Esc でも closeEvent を通して裏方を片付ける
-        self.close()
+        if self.solo is not None:
+            self.set_solo(None)
+        else:
+            self.close()

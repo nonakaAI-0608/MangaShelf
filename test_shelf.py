@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,6 +16,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [BASE, os.path.join(BASE, 'vendor')]
 from PIL import Image  # noqa: E402
 
+import biblio  # noqa: E402
 import covers  # noqa: E402
 import library as L  # noqa: E402
 import novel  # noqa: E402
@@ -73,7 +75,11 @@ class Names(unittest.TestCase):
                 ('さよなら絶望先生 3', 'さよなら絶望先生', '3'), ('[作者] 作品 第07巻', '作品', '7'),
                 ('20世紀少年 01', '20世紀少年', '1'), ('作品（１４） - 作者', '作品', '14'),
                 ('Yurukyan v12', 'ゆるキャン△', '12'), ('作品 下', '作品', '下'), ('作品 10.5巻', '作品', '10.5'),
-                ('作品 25 - 中村 & 野澤', '作品', '25'), ('外伝', '作品', '外伝')):
+                ('作品 25 - 中村 & 野澤', '作品', '25'), ('外伝', '作品', '外伝'),
+                ('私の推しは悪役令嬢。_ 10【イラスト特典付】 - 青乃 下 & いのり。 & 花ヶ田', '私の推しは悪役令嬢。', '10'),
+                ('[青乃 下] 作品 03', '作品', '3'), ('[青乃 下] 作品 03 下', '作品', '3下'), ('作品 1 - 上', '作品', '1上'),
+                ('作品 1 下 - 青乃 上', '作品', '1下'), ('作品 1 - 完全版 下', '作品', '1下'), ('作品 2 (上)', '作品', '2上'),
+                ('作品 - 下', '作品', '下'), ('作品 第2巻 後編', '作品', '2後')):
             self.assertEqual(L.parse_volume(title, series)[1], want, title)
 
     def test_order_and_guess(self):
@@ -341,6 +347,380 @@ class Files(unittest.TestCase):
         self.assertEqual(D.covered_folders(shelf, D.find_groups([shelf])),
                          {self.p('[さ]作品', 'B'): (3, [('「A」', '3巻'), ('「C」', '4～5巻')])})
 
+    def test_add_destination(self):
+        """落とした本の移動先。実際のフォルダと、アプリの中だけで作った棚の両方。"""
+        import add_books as A
+        root, new = self.p('comic'), self.p('dl')
+        for n in ('甲 01', '甲 02'):
+            write_zip(os.path.join(root, '[こ]甲', n + '.zip'), {'1.jpg': RED})
+        write_zip(os.path.join(root, '[お]乙', '乙 01.zip'), {'1.jpg': RED})
+        for n in ('甲 03', '[作者] 丙 第01巻', '甲 02'):
+            write_zip(os.path.join(new, n + '.zip'), {'1.jpg': RED})
+        p = page(root)
+        books = L.scan([p]).books
+        kou = next(b for b in books if b.series_name == '甲')
+        src = os.path.join(new, '甲 03.zip')
+        kinds = {src: A.kind_of(src)}
+        folder = os.path.join(root, '[こ]甲')
+        got = A.choices([p], p, [(kou.series_key, '甲')], '甲', books, kinds)
+        self.assertEqual([(c.folder, c.new) for c in got], [(folder, False), (root, True), (root, False)])
+        self.assertEqual([(o.src, o.dst) for o in A.targets([src], kinds, got[0], p)], [(src, os.path.join(folder, '甲 03.zip'))])
+        # 棚のないところ: 同じ名前の作品があればそこ、なければ新しい作品フォルダ
+        self.assertEqual([(c.folder, c.new) for c in A.choices([p], p, None, '', books, kinds)],
+                         [(folder, False), (root, True), (root, False)])
+        other = os.path.join(new, '[作者] 丙 第01巻.zip')
+        got2 = A.choices([p], p, None, '', books, {other: 'file'})
+        self.assertEqual((got2[0].folder, got2[0].new), (root, True))
+        self.assertEqual(A.targets([other], {other: 'file'}, got2[0], p, name='[へ]丙')[0].dst,
+                         os.path.join(root, '[へ]丙', '[作者] 丙 第01巻.zip'))
+        self.assertEqual(A.twins([src, os.path.join(new, '甲 02.zip')], got[0], books), ['甲 02.zip'])
+        # アプリの中で作った子棚は、作品のフォルダに入れて、その棚に出す
+        got = A.choices([p], p, [(kou.series_key, '甲'), ('9', '番外')], '番外', books, kinds)
+        self.assertEqual((got[0].folder, got[0].names), (folder, [[kou.series_key, '甲'], ['9', '番外']]))
+        # 入れるときの名前を変える
+        box = os.path.join(new, '箱')
+        write_folder(box, {'%d.jpg' % i: RED for i in range(3)})
+        self.assertEqual(A.targets([box], {box: 'images'}, got[0], p, names={box: '甲 05: 特装'})[0].dst, os.path.join(folder, '甲 05： 特装'))
+        # 解凍: 作品フォルダには巻のフォルダを直接並べ、登録フォルダの直下では1つにまとめる
+        info = {'tops': ['v1', 'v2'], 'many': True, 'size': 1}
+        op = A.targets([src], kinds, got[0], p, infos={src: info})[0]
+        self.assertEqual((op.how, op.spread, op.dst), ('extract', True, folder))
+        self.assertEqual(A.problem([op], [p], books), '')
+        self.assertIn('同じ名前', A.problem([op._replace(tops=('甲 01.zip',))], [p], books))
+        op = A.targets([src], kinds, A.Choice('', root), p, names={src: '丁'}, infos={src: info})[0]
+        self.assertEqual((op.spread, op.dst), (False, os.path.join(root, '丁')))
+        op = A.targets([src], kinds, got[0], p, infos={src: {**info, 'many': False}})[0]
+        self.assertEqual((op.spread, op.dst), (False, os.path.join(folder, '甲 03')))
+        # 中に子棚を作って入れる
+        self.assertEqual(got[0].shelf, [[kou.series_key, '甲']])
+        op = A.targets([src], kinds, got[0], p, child='外伝?')[0]
+        self.assertEqual(op.dst, os.path.join(folder, '外伝？', '甲 03.zip'))
+        # 動かせないもの
+        self.assertEqual(A.problem([A.Op(src, os.path.join(folder, '甲 03.zip'), 'move', 'file')], [p], books), '')
+        self.assertIn('同じ名前', A.problem([A.Op(os.path.join(new, '甲 02.zip'), os.path.join(folder, '甲 02.zip'), 'move', 'file')], [p], books))
+        self.assertIn('すでに本棚', A.problem([A.Op(kou.path, os.path.join(root, 'x.zip'), 'move', 'file')], [p], books))
+        self.assertIn('すでに本棚', A.problem([A.Op(root, os.path.join(new, 'x', 'comic'), 'move', 'file')], [p], []))
+        self.assertEqual((A.owner([p], folder), A.owner([p], new)), (p['id'], None))
+        self.assertIsNone(A.owner([{**p, 'excludes': [folder]}], folder))
+
+    def test_add_destination_single(self):
+        """同人誌モード。孫棚・改名した棚・作っただけの棚に落としたとき。"""
+        import add_books as A
+        pages = {'%d.jpg' % i: RED for i in range(3)}
+        for names in (('甲', 'A', '直'), ('甲', 'A', '続', '本1'), ('乙', 'B', '本2')):
+            write_folder(self.p(*names), pages)
+        p = page(self.root, single=True)
+        books = L.scan([p]).books
+
+        def first(names, renames={}):
+            c = A.choices([p], p, names, 'x', books, {'x.zip': 'file'}, renames)[0]
+            return os.path.relpath(c.folder, self.root), c.names
+        self.assertEqual(first([('', '甲'), ('', 'A'), ('', '続')]), (os.path.join('甲', 'A', '続'), None))
+        self.assertEqual(first([('', '甲')]), ('甲', None))
+        self.assertEqual(first([('', '甲'), ('', 'A'), ('', '新')]), (os.path.join('甲', 'A'), [['', '甲'], ['', 'A'], ['', '新']]))
+        self.assertEqual(first([('', '丙'), ('', 'C')]), ('.', [['', '丙'], ['', 'C']]))      # 作っただけの親棚
+        key = L.level_keys(p['id'], [('', '甲'), ('', 'A')])[1]
+        self.assertEqual(first([('', '甲'), ('', 'Z')], {key: ['', 'Z']}), (os.path.join('甲', 'A'), None))
+
+    def test_add_transfer(self):
+        """移動とコピー。別のドライブへは写してから元を消し、失敗したら元が残る。"""
+        import add_books as A
+        from unittest import mock
+        os.makedirs(self.p('to'))
+
+        def make(name):
+            write_folder(self.p('from', name), {'1.jpg': RED})
+            write_folder(self.p('from', name, 'sub'), {'2.jpg': RED})
+            os.makedirs(self.p('from', name, '空'))
+            return self.p('from', name), self.p('to', name)
+
+        def tree(path):
+            return sorted(A.contents(path)[0]), sorted(A.contents(path)[1])
+        a, to = make('a')
+        want = tree(a)
+        A.transfer(a, to, False)
+        self.assertEqual((tree(a), tree(to)), (want, want))
+        with self.assertRaises(FileExistsError):
+            A.transfer(a, to, True)
+        self.assertEqual(tree(a), want)
+        b, to = make('b')
+        A.transfer(b, to, True)
+        self.assertEqual((os.path.exists(b), tree(to)), (False, want))
+        with mock.patch.object(A, 'same_drive', lambda a, b: False):
+            c, to = make('c')
+            A.transfer(c, to, True)
+            self.assertEqual((os.path.exists(c), tree(to)), (False, want))
+            d, to = make('d')
+            for change in ({'stopped': lambda: True}, {'progress': mock.Mock(side_effect=OSError('抜けた'))}):
+                with self.assertRaises((A.Stopped, OSError)):
+                    A.transfer(d, to, True, **change)
+                self.assertEqual((tree(d), sorted(os.listdir(self.p('to')))), (want, ['a', 'b', 'c']))
+            f = self.p('from', 'x.zip')
+            write_zip(f, {'1.jpg': RED})
+            stamp = int(os.stat(f).st_mtime)
+            A.transfer(f, self.p('to', 'x.zip'), True)
+            self.assertEqual((os.path.exists(f), int(os.stat(self.p('to', 'x.zip')).st_mtime)), (False, stamp))
+        made = A.make_folder(self.p('to', '新', '中'))
+        self.assertEqual(made, [self.p('to', '新', '中'), self.p('to', '新')])
+        A.remove_empty(made + [self.p('to', 'a')])
+        self.assertEqual(sorted(os.listdir(self.p('to'))), ['a', 'b', 'c', 'x.zip'])
+
+    def test_extract(self):
+        """書庫の解凍。巻は1段目にそろえ、危ない名前は直し、失敗したら何も残さない。"""
+        import add_books as A
+        import extract as E
+        names = ['作品 01-02/v01-02/第01巻/%d.jpg' % i for i in range(3)] + ['作品 01-02/v01-02/第02巻/%d.jpg' % i for i in range(3)] + \
+            ['作品 01-02/v03/%d.jpg' % i for i in range(3)] + ['作品 01-02/v03/おまけ/%d.jpg' % i for i in range(3)] + \
+            ['作品 01-02/読んで.txt', '__MACOSX/作品 01-02/x.jpg', '作品 01-02/v03/Thumbs.db']
+        files, many = E.layout(names)
+        self.assertTrue(many)
+        self.assertEqual({p.split('/')[0] for p in files.values()}, {'第01巻', '第02巻', 'v03', '読んで.txt'})
+        self.assertIn('v03/おまけ/0.jpg', files.values())
+        self.assertEqual(E.layout(['a/b/%d.jpg' % i for i in range(3)]), ({'a/b/%d.jpg' % i: '%d.jpg' % i for i in range(3)}, False))
+        same = E.layout(['%s/1/%d.jpg' % (a, i) for a in 'ab' for i in range(3)])[0]
+        self.assertEqual({p.split('/')[0] for p in same.values()}, {'a - 1', 'b - 1'})
+        self.assertTrue(E.layout(['01.zip', '02.zip'])[1])
+        bad = E.layout(['../../x.jpg', 'C:/y.jpg', 'con.txt', 'a?.jpg', 'a*.jpg'])[0]
+        self.assertFalse(any('..' in p.split('/') or ':' in p or '?' in p for p in bad.values()))
+        self.assertEqual(len({p.lower() for p in bad.values()}), 5)
+        self.assertTrue(E.can_extract('a.RAR') and not E.can_extract('a.epub') and not E.can_extract('a.pdf'))
+        path, out = self.p('作品.zip'), self.p('棚')
+        os.makedirs(out)
+        write_zip(path, {n: RED for n in names})
+        info = E.inspect(path)
+        self.assertEqual((sorted(info['tops']), info['many']), (sorted(['第01巻', '第02巻', 'v03', '読んで.txt']), True))
+        op = A.Op(path, out, 'extract', 'folder', True, tuple(info['tops']), info['size'])
+        size = []
+        self.assertEqual(sorted(map(os.path.basename, A.unpack(op, size.append))), sorted(info['tops']))
+        with open(os.path.join(out, '第02巻', '1.jpg'), 'rb') as f:
+            self.assertEqual(f.read(), RED)
+        with self.assertRaises(OSError):            # 同じ名前があれば、何も残さず上書きもしない
+            A.unpack(op)
+        self.assertEqual(sorted(os.listdir(out)), sorted(info['tops']))
+        # 前からある案内などのファイルは、確かめて上書きする
+        self.assertEqual(info['loose'], ['読んで.txt'])
+        op2 = op._replace(loose=tuple(info['loose']))
+        for top in ('第01巻', '第02巻', 'v03'):
+            self.assertIn(top, A.problem([op2], [page(self.root)], []) or top)
+            shutil.rmtree(os.path.join(out, top))
+        self.assertEqual(A.problem([op2], [page(self.root)], []), '')
+        self.assertEqual(A.problem([op2, op2._replace(tops=('読んで.txt',))], [page(self.root)], []), '')
+        self.assertIn('同じ名前', A.problem([op], [page(self.root)], []))
+        with mock.patch.object(A.trash, 'move') as move:
+            made = A.unpack(op2)
+        self.assertEqual((sorted(map(os.path.basename, made)), move.called), (['v03', '第01巻', '第02巻'], False))    # 中身は同じ
+        for top in ('第01巻', '第02巻', 'v03'):
+            shutil.rmtree(os.path.join(out, top))
+        with open(os.path.join(out, '読んで.txt'), 'wb') as f:
+            f.write(b'old')
+        with mock.patch.object(A.trash, 'move', return_value=False), self.assertRaises(OSError):
+            A.unpack(op2)
+        self.assertEqual(os.listdir(out), ['読んで.txt'])           # ごみ箱へ移せなければ、元のまま
+        with mock.patch.object(A.trash, 'move', lambda p: not os.remove(p)):
+            A.unpack(op2)
+        with open(os.path.join(out, '読んで.txt'), 'rb') as f:
+            self.assertEqual(f.read(), RED)
+        for old, ok in ((RED, True), (BLUE, False)):        # 中身の違う画像は上書きしない
+            for name, data in (('a.jpg', old), ('b.jpg', RED)):
+                with open(self.p(name), 'wb') as f:
+                    f.write(data)
+            if ok:
+                self.assertEqual(A.clashes(self.p('.'), {'a.jpg': self.p('b.jpg'), 'c.jpg': self.p('b.jpg')}), {'a.jpg': True})
+            else:
+                self.assertRaises(OSError, A.clashes, self.p('.'), {'a.jpg': self.p('b.jpg')})
+        os.remove(self.p('a.jpg'))
+        os.remove(self.p('b.jpg'))
+        broken = self.p('壊れ.zip')
+        with open(path, 'rb') as f:
+            data = bytearray(f.read())
+        at = data.index(RED)
+        data[at + 20:at + 40] = b'x' * 20
+        with open(broken, 'wb') as f:
+            f.write(data)
+        with self.assertRaises(E.ExtractError):
+            A.unpack(op._replace(src=broken, dst=self.p('新'), spread=False))
+        with self.assertRaises(A.Stopped):
+            A.unpack(op._replace(dst=self.p('新'), spread=False), stopped=lambda: True)
+        self.assertEqual(sorted(os.listdir(self.p('.'))), ['作品.zip', '壊れ.zip', '棚'])
+
+    def test_extract_many(self):
+        """まとめて解凍: ぶつかる書庫だけを外し、残りは続ける。"""
+        import add_books as A
+        import extract as E
+        work = os.path.join(self.root, '作品')
+        os.makedirs(work)
+
+        def pack(name, volumes, ad=RED):
+            path = os.path.join(work, name)
+            write_zip(path, dict([('外/第%02d巻/%d.jpg' % (v, i), RED) for v in volumes for i in range(3)] + [('外/案内.url', ad)]))
+            return path
+        one, two, again = pack('01-02.zip', (1, 2)), pack('03-04.zip', (3, 4)), pack('別の04-05.zip', (4, 5))
+        shelf = page(self.root)
+        ops = [A.extract_op(shelf, p, E.inspect(p), True) for p in (one, two, again)]
+        self.assertEqual([(op.spread, op.dst) for op in ops], [(True, work)] * 3)
+        self.assertEqual(A.extract_clash(ops[1], A.made_by(ops[0])), ('', []))      # 案内のファイルは重なってもよい
+        self.assertIn('第04巻', A.extract_clash(ops[2], A.made_by(ops[1]))[0])
+        single = A.extract_op(shelf, one, E.inspect(one), False)
+        self.assertEqual((single.spread, single.dst), (False, os.path.join(work, '01-02')))
+        self.assertEqual(A.extract_op(page(work), one, E.inspect(one), True).spread, False)     # 登録したフォルダの直下
+        self.assertEqual(A.extract_op(page(self.root, single=True), one, E.inspect(one), True).spread, False)
+        worker = A.Worker([ops[0], ops[2], ops[1]])     # 確かめた後で名前がぶつかっても、残りは解凍する
+        worker._run()
+        self.assertEqual((worker.extracted, len(worker.errors)), ([one, again], 1))
+        self.assertEqual(sorted(os.listdir(work)), sorted(
+            ['01-02.zip', '03-04.zip', '別の04-05.zip', '案内.url', '第01巻', '第02巻', '第04巻', '第05巻']))
+        self.assertEqual(A.extract_clash(ops[0])[0], '同じ名前のものがすでにあります: 第01巻')
+
+    def test_readings(self):
+        """入力した読みは、並び順と検索にだけ使う。"""
+        for name in ('[か]甲', '乙', '丙'):
+            write_zip(self.p('漫画', name, '01.zip'), {'1.jpg': RED})
+        p = page(self.p('漫画'))
+        books = L.scan([p]).books
+        shelves = L.build_shelves(books)
+        self.assertEqual(shelves[0].name, '甲')
+        readings = {next(s for s in shelves if s.name == n).reading_key: r for n, r in (('甲', 'わ'), ('丙', 'アア'), ('乙', 'あい'))}
+        got = L.build_shelves(books, readings=readings)
+        self.assertEqual([(s.name, s.reading) for s in got], [('丙', 'ああ'), ('乙', 'あい'), ('甲', 'わ')])
+        self.assertEqual((L.GROUPS[got[0].group], 'ああ' in got[0].search), ('あ', True))
+        p = page(self.p('同人'), single=True)
+        for names in (('甲', '本1'), ('乙', 'A', '本2'), ('乙', 'B', '本3')):
+            write_folder(self.p('同人', *names), {'%d.jpg' % i: RED for i in range(3)})
+        books = L.scan([p]).books
+        head = L.with_headings(L.build_single_shelves(books, p))
+        keys = {s.name: s.reading_key for s in head}
+        got = L.with_headings(L.build_single_shelves(books, p, readings={keys['甲']: 'い', keys['乙']: 'う', keys['B']: 'あ'}))
+        self.assertEqual([s.name for s in got], ['甲', '乙', 'B', 'A'])
+        self.assertEqual((got[0].reading, got[1].reading), ('い', 'う'))
+        got = L.with_headings(L.build_single_shelves(books, p, readings={keys['甲']: 'う', keys['乙']: 'い'}))
+        self.assertEqual([s.name for s in got], ['乙', 'A', 'B', '甲'])
+
+    def test_nest_work(self):
+        """作品の棚を、別の作品の子棚にする。後から増えた巻も付いて行き、戻せば元どおりになる。"""
+        for path in (('[か]甲', '01.zip'), ('[お]乙', '01.zip'), ('[お]乙', '外伝', 'a.zip'), ('[ち]丙', '01.zip')):
+            write_zip(self.p(*path), {'1.jpg': RED})
+        p = page(self.root)
+        books = L.scan([p]).books
+        key = {s.name: s.key for s in L.build_shelves(books)}
+        by = {os.path.relpath(b.path, self.root).replace(os.sep, '/'): b for b in books}
+        children = {key['乙']: {'name': '乙', 'kana': 'お', 'shelves': [{'id': '1', 'name': '外伝', 'folders': [self.p('[お]乙', '外伝')]}]},
+                    key['甲']: {'name': '甲', 'kana': 'か', 'shelves': [{'id': '2', 'name': '外伝', 'folders': []}]}}
+        places = {by['[ち]丙/01.zip'].path: [key['乙'], '']}
+
+        def shown(c, pl):
+            return [(s.name, s.parent, [os.path.relpath(b.path, self.root) for b in s.books]) for s in L.build_shelves(books, children=c, places=pl)]
+        before = shown(children, places)
+        c, pl, child_id = L.nest_work(children, places, key['乙'], '乙', (key['甲'], '甲', 'か'))
+        got = L.build_shelves(books, children=c, places=pl)
+        self.assertEqual([(s.name, s.parent, len(s.books), s.nested) for s in got],
+                         [('甲', '', 1, False), ('外伝', '甲', 0, False), ('乙', '甲', 2, True), ('外伝 (2)', '甲', 1, False)])
+        self.assertEqual([(s.name, len(s.books)) for s in L.whole_works(got)], [('甲', 2), ('乙', 2)])   # 甲と乙の1巻は重複ではない
+        write_zip(self.p('[お]乙', '02.zip'), {'1.jpg': RED})
+        new = next(b for b in L.scan([p]).books if b.path.endswith('02.zip'))
+        self.assertEqual(L.folder_place(new, c), [key['甲'], child_id])
+        # さらに別の作品の中へ入れても、一緒に付いて行く
+        c2, pl2, _ = L.nest_work(c, pl, key['甲'], '甲', (key['丙'], '丙', 'ち'))
+        self.assertEqual(L.folder_place(new, c2), [key['丙'], child_id])
+        c, pl = L.unnest_work(c, pl, key['甲'], child_id, '乙', 'お')
+        got = shown(c, pl)
+        self.assertEqual([(n, a, b) for n, a, b in got if n != '外伝 (2)'], [x for x in before if x[2] != ['[お]乙\\外伝\\a.zip']])
+        self.assertIn(('外伝 (2)', '乙', ['[お]乙\\外伝\\a.zip']), got)
+
+    def test_change_parent(self):
+        """同人誌モードの棚を、ほかの棚の中へ入れる・出す・名前を変える。"""
+        for path in (('甲', 'x', '本1'), ('甲', '本2'), ('乙', 'y', '本3'), ('乙', 'y', 'z', '本4'), ('丙', '本5')):
+            write_folder(self.p(*path), {'%d.jpg' % i: RED for i in range(3)})
+        p = page(self.root, single=True)
+        books = L.scan([p]).books
+        names = lambda *n: [['', x] for x in n]
+        state = [{}, {}, []]        # renames, moves, made
+
+        def shown():
+            return {'/'.join(n[1] for n in s.names): sorted(b.title for b in s.books)
+                    for s in L.build_single_shelves(books, p, renames=state[0], moves=state[1], made=[n for _, n in state[2]])}
+
+        def change(old, new):
+            renames, moved, made = L.rename_shelf(books, p, names(*old), names(*new), state[1], state[0], state[2])
+            state[0], state[2] = renames, made
+            for b, to in moved.items():
+                state[1].pop(b.path, None)
+                if to is not None:
+                    state[1][b.path] = to
+        first = shown()
+        self.assertEqual(first, {'甲': ['本2'], '甲/x': ['本1'], '乙': [], '乙/y': ['本3'], '乙/y/z': ['本4'], '丙': ['本5']} if '乙' in first else
+                         {'甲': ['本2'], '甲/x': ['本1'], '乙/y': ['本3'], '乙/y/z': ['本4'], '丙': ['本5']})
+        change(['甲'], ['丙', '甲'])
+        self.assertEqual({k: v for k, v in shown().items() if v},
+                         {'丙': ['本5'], '丙/甲': ['本2'], '丙/甲/x': ['本1'], '乙/y': ['本3'], '乙/y/z': ['本4']})
+        change(['丙'], ['丁'])         # 入れた先の名前を変えても、離れない
+        change(['丁', '甲'], ['丁', '己'])
+        self.assertEqual({k: v for k, v in shown().items() if '丁' in k}, {'丁': ['本5'], '丁/己': ['本2'], '丁/己/x': ['本1']})
+        change(['乙', 'y'], ['丁', '己', 'y'])      # 3段より深い棚は、1つ上にまとまる
+        self.assertEqual({k: v for k, v in shown().items() if v},
+                         {'丁': ['本5'], '丁/己': ['本2'], '丁/己/x': ['本1'], '丁/己/y': ['本3', '本4']})
+        change(['丁', '己', 'y'], ['y'])
+        self.assertEqual({k: v for k, v in shown().items() if v},
+                         {'丁': ['本5'], '丁/己': ['本2'], '丁/己/x': ['本1'], 'y': ['本3'], 'y/z': ['本4']})
+        change(['y'], ['乙', 'y'])
+        change(['丁', '己'], ['甲'])
+        change(['丁'], ['丙'])
+        self.assertEqual((shown(), state[0]), (first, {}))     # 元どおりなら、何も覚えていない
+        # 棚の key の付け替え
+        a, b = L.shelf_key(1, names('甲')), L.shelf_key(1, names('丙', '甲'))
+        go, back = L.moved_key(1, names('甲'), names('丙', '甲')), L.moved_key(1, names('丙', '甲'), names('甲'))
+        for old, new, order in ((a[0], b[0], True), (a[1], L.subs_key(b[0]), True), (a[0] + 'x', b[0] + '//x', True), (a[0], b[0], False)):
+            self.assertEqual((go(old, order), back(new, order)), (new, old))
+        self.assertEqual(go(a[1]), b[0])
+        self.assertEqual(go(a[1] + '違う', True), a[1] + '違う')
+
+    def test_titles_and_guess(self):
+        """棚の名前の変更と、推測した読み。推測が頭文字の印と違えば使わない。"""
+        for name in ('なに', '[こ]古見', '[か]漢字', 'ABC'):
+            write_zip(self.p(name, '01.zip'), {'1.jpg': RED})
+        p = page(self.root)
+        books = L.scan([p]).books
+        keys = {s.name: s.work_key for s in L.build_shelves(books)}
+        guess = {'なに？': 'なに', '古見': 'ふるみ', '漢字': 'かんじ'}.get
+        got = L.build_shelves(books, titles={keys['なに']: 'なに？'}, guess=lambda n: guess(n, ''))
+        self.assertEqual([(s.name, s.reading) for s in got], [('漢字', 'かんじ'), ('古見', ''), ('なに？', 'なに'), ('ABC', '')])
+        self.assertEqual((got[2].original, got[2].books[0].label, 'なに' in got[2].search), ('なに', '1', True))
+        got = L.build_shelves(books, readings={keys['古見']: 'こみ'}, guess=lambda n: guess(n, ''))
+        self.assertEqual({s.name: s.reading for s in got}['古見'], 'こみ')
+        import yomi
+        if yomi.available():
+            self.assertEqual([yomi.guess(n) for n in ('銀魂', '君に届け！', 'BLEACH', '')], ['ぎんたま', 'きみにとどけ', '', ''])
+
+    def test_trash_check(self):
+        """ごみ箱へ移す前の確認。最後の1冊、書庫の中の1巻、別の本が入ったフォルダは移せない。"""
+        import trash as T
+        from types import SimpleNamespace as N
+        for name in ('a.zip', 'b.zip'):
+            write_zip(self.p(name), {'1.jpg': RED})
+        write_folder(self.p('本'), {'1.jpg': RED})
+        with open(self.p('本', 'メモ.txt'), 'w') as f:
+            f.write('x')
+        a, b, folder = (N(path=self.p(n), kind=k) for n, k in (('a.zip', 'archive'), ('b.zip', 'archive'), ('本', 'folder')))
+        everything = [a, b, folder]
+        real, T.bin_problem = T.bin_problem, lambda path, size: ''
+        try:
+            self.assertEqual(T.check(a, [b], everything), ('', []))
+            self.assertIn('最後の1冊', T.check(a, [], everything)[0])
+            self.assertIn('最後の1冊', T.check(a, [N(path=self.p('ない.zip'), kind='archive')], everything)[0])
+            self.assertIn('何巻も', T.check(N(path=self.p('a.zip', '01'), kind='part'), [b], everything)[0])
+            self.assertIn('展開した', T.check(N(path=self.p('本') + os.sep, kind='tree'), [a], everything)[0])
+            self.assertIn('見つかりません', T.check(N(path=self.p('ない.zip'), kind='archive'), [b], everything)[0])
+            problem, notes = T.check(folder, [a], everything)
+            self.assertEqual((problem, 'メモ.txt' in notes[0]), ('', True))
+            inner = N(path=self.p('本', '別.zip'), kind='archive')
+            write_zip(inner.path, {'1.jpg': RED})
+            self.assertIn('別の本', T.check(folder, [a], everything + [inner])[0])
+            self.assertIn('最後の1冊', T.check(folder, [inner], everything)[0])      # 残る本がそのフォルダの中
+        finally:
+            T.bin_problem = real
+        self.assertEqual(T.bin_problem(self.p('a.zip'), 100), '')
+        self.assertIn('上限', T.bin_problem(self.p('a.zip'), 2 ** 60))
+        self.assertIn('ごみ箱がありません', T.bin_problem(r'\\server\share\a.zip', 1))
+
     def test_find_missing(self):
         import duplicates as D
         write_zip(self.p('a.zip'), {'1.jpg': RED})
@@ -599,6 +979,23 @@ class Files(unittest.TestCase):
         self.assertEqual(covers.list_pages(second.path, 'part')['names'], ['%d.jpg' % i for i in range(4)])
         import duplicates as D
         self.assertEqual(D.find_missing([second.path], set()), set())
+        # 1冊に戻す。中の巻の記録は残し、解凍したら引き継ぐ
+        for i, b in enumerate(shelf.books):
+            store.set_date(b.path, '200%d' % (5 - i))
+            store.set_read(b, True, 10 + i)
+        joined = store.apply_scan(L.scan(pages), pages)
+        store.mark_volumes(joined)
+        b, = joined
+        self.assertEqual((b.kind, b.volumes, b.label, L.volume_name(b.label), b.order), ('archive', 3, '1～3', '第1～3巻', (0, 1.0, 0)))
+        self.assertEqual((store.dates[path], store.reads[path], store.dates[second.path]), ('2003', 12, '2004'))
+        import lift
+        self.assertEqual(lift.by_title([b], '作品')[path], os.path.splitext(os.path.basename(path))[0])
+        out_folder = os.path.join(self.root, 'x', '作品 第2巻')
+        store.carry_parts(path, [os.path.dirname(out_folder), out_folder])
+        self.assertEqual((store.dates[out_folder], store.reads[out_folder], store.tags[out_folder]), ('2004', 11, ['印']))
+        self.assertNotIn(os.path.dirname(out_folder), store.dates)
+        books = store.apply_scan(L.scan(pages, insides=store.insides), pages)       # 設定で分けることもできる
+        self.assertEqual([x.kind for x in books], ['part'] * 3)
         # 1巻だけを隠す・別の本棚へ移す
         hide, move = page(self.root, excludes=[second.path]), L.new_page(2, '別', works=[second.path])
         self.assertEqual(sorted(b.title for b in L.scan([hide], insides=store.insides).books), ['作品 第1巻', '作品 第3巻'])
@@ -922,6 +1319,966 @@ class Files(unittest.TestCase):
         for b in L.scan([page(self.root)]).books:
             self.color(b.path, b.kind)
         self.assertEqual(snapshot(), before)
+
+
+
+def ndl(*books, total=None):
+    """国立国会図書館サーチの返事。books: (題名, 巻, レーベル, 発売, 作者, 出版社)"""
+    def one(title, volume, label, date, author='岩明, 均, 1960-', publisher='講談社'):
+        def named(tag, text):
+            return '<d:%s><r:Description><r:value>%s</r:value></r:Description></d:%s>' % (tag, text, tag) if text else ''
+        return ('<record><recordData><r:RDF xmlns:r="r" xmlns:d="d" xmlns:t="t" xmlns:f="f"><d:BibResource><t:title>x</t:title>%s%s%s'
+                '<t:creator><f:Agent><f:name>%s</f:name></f:Agent></t:creator><d:creator>岩明均 著</d:creator>'
+                '<t:publisher><f:Agent><f:name>%s</f:name></f:Agent></t:publisher><t:date>%s</t:date><t:issued>%s</t:issued>'
+                '</d:BibResource></r:RDF></recordData></record>') % (named('title', title), named('volume', volume),
+                                                                   named('seriesTitle', label), author, publisher, date, date[:4])
+    return ('<searchRetrieveResponse xmlns="z"><numberOfRecords>%d</numberOfRecords><records>%s</records></searchRetrieveResponse>'
+            % (len(books) if total is None else total, ''.join(one(*b) for b in books))).encode()
+
+
+class Sections(unittest.TestCase):
+    def test_parse(self):
+        """「第6部 … 1」は6巻ではなく、第6部の1巻。"""
+        s = 'ジョジョの奇妙な冒険'
+        for title, order, label in ((s + ' 第6部 ストーンオーシャン 1', (0.5, 6, 1.0, 0), '第6部 1'),
+                                    (s + ' 第六部 第17巻', (0.5, 6, 17.0, 0), '第6部 17'), (s + ' Part 7 SBR v03', (0.5, 7, 3.0, 0), '第7部 3'),
+                                    (s + ' 第十二期 2', (0.5, 12, 2.0, 0), '第12期 2'),
+                                    (s + ' 第3部', (0, 3.0, 0), '3'), (s + ' 第3部 (2002)', (0, 3.0, 0), '3'), (s + ' 第3部 完', (0, 3.0, 0), '3'),
+                                    (s + ' 63', (0, 63.0, 0), '63'), (s + ' 第3話', (0, 3.0, 0), '3')):
+            self.assertEqual(L.parse_volume(title, s), (order, label), title)
+        self.assertEqual([L.volume_name(x) for x in ('第6部 1', '第6部 3上', '12')], ['第6部 第1巻', '第6部 第3巻 上', '第12巻'])
+        self.assertEqual([L.without_section(x) for x in ('第6部 ストーンオーシャン', '第6部', '作品 第6部')], ['ストーンオーシャン', '', '作品 第6部'])
+
+    def test_duplicates(self):
+        import duplicates
+        with tempfile.TemporaryDirectory() as root:
+            for name in ['作品 1', '作品 2', '作品 6', '別 6'] + ['作品 第6部 石 %d' % i for i in (1, 2, 6)] + ['作品 球 1', '作品 球 2']:
+                write_folder(os.path.join(root, '作品', name), {'%d.jpg' % k: RED for k in range(3)})
+            books = L.scan([page(root)]).books
+            by = {b.title: b for b in books}
+
+            def groups(children={}, places={}):
+                return [sorted(b.title for b in v) for _, v in duplicates.find_groups(L.whole_works(L.build_shelves(books, children=children, places=places)))]
+            self.assertEqual(sorted(groups()), [['作品 1', '作品 球 1'], ['作品 2', '作品 球 2'], ['作品 6', '別 6']])
+            main = L.build_shelves(books)[0]
+            self.assertEqual([b.label for b in main.books][-3:], ['第6部 1', '第6部 2', '第6部 6'])       # 本編の後ろに並ぶ
+            self.assertEqual(L.volume_labels(main.books[-3:]), ['1', '2', '6'])
+            self.assertEqual(L.volume_labels(main.books)[-1], '第6部 6')
+            children = {main.key: {'name': '作品', 'kana': '', 'shelves': [{'id': '1', 'name': '第7部 球', 'folders': []}]}}
+            places = {by['作品 球 %d' % i].path: [main.key, '1'] for i in (1, 2)}
+            child = L.build_shelves(books, children=children, places=places)[1]
+            self.assertEqual((child.numbered, [child.label(b) for b in child.books]), (True, ['1', '2']))
+            stone = {by['作品 第6部 石 %d' % i].path: [main.key, '1'] for i in (1, 2, 6)}
+            child = L.build_shelves(books, children=children, places=stone)[1]
+            self.assertEqual([child.label(b) for b in child.books], ['1', '2', '6'])        # 部の名前は出さない
+            child = L.build_shelves(books, children=children, places={**places, by['作品 1'].path: [main.key, '1']})[1]
+            self.assertEqual((child.numbered, child.label(by['作品 1'])), (False, '作品 1'))       # 同じ巻があれば題名を出す
+            self.assertEqual(groups(children, places), [['作品 6', '別 6']])      # 題名に部がなくても、棚の名前で見分ける
+
+
+class Worker(unittest.TestCase):
+    def test_shelf_gone(self):
+        """本棚が強制終了されて結果を返せなくなった裏方は、エラーを出さずに終わる。"""
+        proc = subprocess.Popen([sys.executable, os.path.join(BASE, 'launcher.py'), '--worker'],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ask = (json.dumps({'do': 'inside', 'path': 'C:/ない.zip'}) + '\n').encode()
+        proc.stdin.write(ask)
+        proc.stdin.flush()
+        self.assertIn(b'"ok"', proc.stdout.readline())      # ふだんは返事をする
+        proc.stdout.close()
+        proc.stdin.write(ask)
+        proc.stdin.close()
+        error = proc.stderr.read()
+        proc.stderr.close()
+        self.assertEqual((proc.wait(20), error), (0, b''))
+
+
+class Biblio(unittest.TestCase):
+    def test_dates(self):
+        for texts, date in ((['2013.08.09', '2013'], '2013-08-09'), (['2014.8', '2014'], '2014-08'), (['[2013]'], '2013'),
+                            (['2013年8月9日'], '2013-08-09'), (['２０１３／８'], '2013-08'), (['2013.13'], '2013'),
+                            (['2022.4 (96刷)'], ''), (['不明'], ''), ([], '')):
+            self.assertEqual(biblio.date_of(texts), date, texts)
+        self.assertEqual([L.show_date(d) for d in ('2013-08-09', '2014-08', '2013', '')], ['2013年8月9日', '2014年8月', '2013年', ''])
+        for d in ('2013-08-09', '2014-08', '2013'):
+            self.assertEqual(biblio.date_of([L.show_date(d)]), d)
+
+    def test_names(self):
+        self.assertEqual([biblio.person(n) for n in ('岩明, 均, 1960-', '岩明　均', 'Isayama, Hajime')], ['岩明均', '岩明均', 'Hajime Isayama'])
+
+    def test_editions(self):
+        """通常版・完全版・別の作品を分ける。"""
+        total, records = biblio.read(ndl(
+            *[('寄生獣', str(i), 'KCDX', '2014.%d' % i) for i in range(1, 4)],
+            *[('寄生獣 : 完全版. %d' % i, str(i), 'アフタヌーンKCDX ; %d' % i, '2003.%d' % i) for i in range(1, 3)],
+            ('寄生獣リバーシ', '1', 'アフタヌーンKC', '2018.8', '太田, モアレ'),
+            ('寄生獣 フルカラー版(001)', '', '寄生獣 フルカラー版', '2014-02-21'),
+            ('寄生獣', '1', 'KCDX', '2015.4')))
+        self.assertEqual((total, len(records)), (8, 8))
+        found = biblio.editions(records, '寄生獣', ['1', '2'])
+        self.assertEqual([(e['title'], e['sub'], e['label'], e['author'], e['exact']) for e in found[:2]],
+                         [('寄生獣', '完全版', 'アフタヌーンKCDX', '岩明均', True), ('寄生獣', '', 'KCDX', '岩明均', True)])
+        self.assertEqual(found[0]['found'], {'1': '2003-01', '2': '2003-02'})
+        self.assertEqual(found[1]['found'], {'1': '2014-01', '2': '2014-02'})     # 重版ではなく、早いほう
+        color = next(e for e in found if e['title'] == '寄生獣 フルカラー版')
+        self.assertEqual((color['label'], color['volumes']), ('', {'1': '2014-02-21'}))
+        self.assertIn('寄生獣リバーシ', [e['title'] for e in found if not e['exact']])
+
+    def test_reading_in_title(self):
+        """巻によって題名に読みが入っていても、1つの版にまとめる。0巻は題名が違っても入れる。"""
+        records = biblio.read(ndl(('斉木楠雄のΨ (サイ) 難', '1', 'ジャンプ・コミックス', '2012.9'), ('斉木楠雄のΨ(サイ)難', '2', 'ジャンプ・コミックス', '2013.5'),
+                                  ('斉木楠雄のΨ難', '3', 'ジャンプコミックス', '2015.2'),
+                                  ('超能力者斉木楠雄のΨ (サイ) 難 : 短編集. 0', '0', 'ジャンプ・コミックス', '2012.5'),
+                                  ('斉木楠雄のΨ (サイ) 難', '1', 'ジャンプremix', '2020.6')))[1]
+        best = biblio.editions(records, '斉木楠雄のΨ難', list('0123'))[0]
+        self.assertEqual((best['title'], best['found']), ('斉木楠雄のΨ難', {'0': '2012-05', '1': '2012-09', '2': '2013-05', '3': '2015-02'}))
+        self.assertEqual([biblio.bare(t) for t in ('鬼滅の刃(ヤイバ)', '甲(アニメ)', 'かな(カナ)', '乙(上)')], ['鬼滅の刃', '甲(アニメ)', 'かな(カナ)', '乙(上)'])
+
+    def test_title_changed(self):
+        """途中の巻から題名の書き方が変わった続きは、まとめる。別の作品は、まとめない。"""
+        first = [('Sket dance', str(i), 'ジャンプ・コミックス', '2012.%d' % i) for i in range(1, 4)]
+
+        def found(*more):
+            return [(e['title'], len(e['volumes'])) for e in biblio.editions(
+                biblio.read(ndl(*first, *more))[1], 'SKET DANCE', [str(i) for i in range(1, 6)])]
+        go = [('スケット・ダンス', '4', 'ジャンプ・コミックス', '2013.2'), ('スケット・ダンス', '5', 'ジャンプ・コミックス', '2013.4')]
+        self.assertEqual(found(*go), [('Sket dance', 5)])
+        for more in ([('別の話', '1', 'ジャンプ・コミックス', '2013.2'), ('別の話', '4', 'ジャンプ・コミックス', '2013.5')],    # 1巻からある
+                     [('別の話', '4', 'ジャンプ・コミックス', '2010.2')],                    # 発売日が巻の順でない
+                     [('別の話', '4', '別のレーベル', '2013.2')], [('別の話', '4', 'ジャンプ・コミックス', '2013.2', '別人')]):
+            self.assertEqual(found(*more)[0], ('Sket dance', 3), more)
+            self.assertEqual(len(found(*more)), 2)
+
+    def test_label_romanized(self):
+        """レーベルの書き方が違う巻が、抜けた所にちょうど入るならまとめる。別の版は、まとめない。"""
+        main = [('刃牙', str(i), '少年チャンピオン・コミックス', '1992.%d' % (i * 2)) for i in (2, 3, 5)]
+
+        def found(*more):
+            return [len(e['volumes']) for e in biblio.editions(
+                biblio.read(ndl(*main, *more))[1], '刃牙', [str(i) for i in range(1, 6)])]
+        self.assertEqual(found(('刃牙', '1', 'Shōnen champion comics', '1992.3'), ('刃牙', '4', 'Shōnen champion comics', '1992.9')), [5])
+        for more in ([('刃牙', '1', 'ワイド版', '2003.9')], [('刃牙', '1', 'ワイド版', '2003.9'), ('刃牙', '2', 'ワイド版', '2003.10')],
+                     [('刃牙', '9', 'ワイド版', '2003.9')], [('刃牙 : 完全版', '1', 'Shōnen champion comics', '1992.3')]):
+            self.assertEqual(found(*more), [3, len(more)], more)
+
+    def test_search_more(self):
+        """足りない巻があるときだけ、題名のはじめと作者名で探し直す。"""
+        first = biblio.read(ndl(('斉木楠雄のΨ難', '1', 'J', '2012.9'), ('斉木楠雄のΨ難', '3', 'J', '2013.9')))[1]
+        with mock.patch.object(biblio, '_get', side_effect=lambda q, start: asked.append(q) or ndl(
+                ('斉木楠雄のΨ難', '1', 'J', '2012.9'), ('斉木楠雄のΨ(サイ)難', '2', 'J', '2013.1'))):
+            asked = []
+            self.assertEqual([r['volume'] for r in biblio.search_more(first, '斉木楠雄のΨ難', list('123'))], ['2'])
+            self.assertIn('title="斉木楠雄の" AND creator="岩明均"', asked[0])
+            asked = []
+            self.assertEqual((biblio.search_more(first, '斉木楠雄のΨ難', ['1', '3']), biblio.search_more(first, '別の本', ['1', '2']), asked), ([], [], []))
+        self.assertEqual([biblio.head_of(t) for t in ('進撃の巨人', '甲乙', 'ワン☆ツー')], ['進撃の', '甲乙', 'ワン'])
+
+    def test_only_books(self):
+        data = ndl(('甲', '1', '', '2013'), ('甲', '2', '', '2013')).replace(
+            b'<t:title>x', '<d:materialType xmlns:s="s" s:label="映像資料"/><t:title>x'.encode(), 1)
+        self.assertEqual([r['volume'] for r in biblio.read(data)[1]], ['2'])
+
+    def test_label_changed(self):
+        """途中でレーベル名の書き方が変わった版は、1つにまとめる。同じ巻のある別の版とは分ける。"""
+        records = biblio.read(ndl(*[('進撃', str(i), '講談社コミックス', '2010.%d' % i) for i in range(1, 3)],
+                                  ('進撃', '3', '講談社コミックスマガジン', '2010.12'),
+                                  *[('進撃', str(i), 'BILINGUAL', '2013.%d' % i) for i in range(1, 3)]))[1]
+        self.assertEqual([len(e['volumes']) for e in biblio.editions(records, '進撃', ['1', '2', '3'])], [3, 2])
+
+    def test_publisher_renamed(self):
+        """出版社の名前が変わって出し直された巻は、最初の発売日にする。"""
+        records = biblio.read(ndl(*[('鋼', str(i), 'ガンガンコミックス', '2003.%d' % i, '荒川弘', 'スクウェア・エニックス') for i in range(1, 6)],
+                                  *[('鋼', str(i), 'ガンガンコミックス', '2002.%d' % i, '荒川弘', 'エニックス') for i in range(1, 3)]))[1]
+        found = biblio.editions(records, '鋼', ['1', '2', '3'])
+        self.assertEqual([(e['publisher'], e['found']) for e in found],
+                         [('スクウェア・エニックス', {'1': '2002-01', '2': '2002-02', '3': '2003-03'})])
+
+    def test_match(self):
+        self.assertEqual(biblio.match(['1', '上', '9'], {'1': 'a', '上': 'b', '2': 'c'}), {'1': 'a', '上': 'b'})
+        self.assertEqual(biblio.match(['読切の本'], {'1': 'a'}), {'読切の本': 'a'})     # 1冊だけの作品
+        self.assertEqual(biblio.match(['1'], {'': 'a'}), {'1': 'a'})
+        self.assertEqual(biblio.match(['2'], {'1': 'a'}), {})
+
+    def test_search(self):
+        """決まった件数ずつ、順番に取る。途中でやめたら、そこまでを返す。"""
+        with mock.patch.object(biblio, 'PAGE', 200), mock.patch.dict(biblio._kept, clear=True), mock.patch.object(biblio, '_get', side_effect=lambda q, start: asked.append((q, start)) or ndl(('甲', '1', '', '2013'), total=450)):
+            asked = []
+            records, total = biblio.search('甲"乙', '丙')
+            self.assertEqual((len(records), total, [s for _, s in asked]), (3, 450, [1, 201, 401]))
+            self.assertEqual(asked[0][0], 'title="甲 乙" AND creator="丙" AND ' + biblio.BOOKS)
+            asked = []
+            biblio.search('甲', digital=True, stopped=lambda: len(asked) == 1)
+            self.assertEqual(asked, [('title="甲" AND dpid="jpro-online"', 1)])
+
+    def test_errors(self):
+        self.assertEqual(biblio.read(b'<a><diagnostic><message>Record does not exist</message></diagnostic></a>'), (0, []))
+        for data in (b'<html', b'<searchRetrieveResponse><diagnostics/></searchRetrieveResponse>'):
+            self.assertRaises(biblio.BiblioError, biblio.read, data)
+        with mock.patch.object(biblio, 'INTERVAL', 0), mock.patch.object(biblio, 'RETRY', (0, 0)):
+            for error in (biblio.urllib.error.HTTPError('u', 429, '', {}, None), biblio.urllib.error.URLError('x'), TimeoutError()):
+                with mock.patch.object(biblio.urllib.request, 'urlopen', side_effect=error):
+                    self.assertRaises(biblio.BiblioError, biblio.search, '甲')
+            with mock.patch.object(biblio, '_ask', side_effect=[biblio._Busy('x'), biblio._Busy('x'), b'ok']) as ask:       # 混雑は頼み直す
+                self.assertEqual((biblio._get('q', 1), ask.call_count), (b'ok', 3))
+
+    def test_store_and_order(self):
+        """発売日を覚え、場所が変わっても引き継ぐ。発売日の順に並べる。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, 'c')
+            for name, n in (('甲', 2), ('乙', 1), ('丙', 1)):
+                for i in range(n):
+                    write_folder(os.path.join(root, name, '%s %02d' % (name, i + 1)), {'%d.jpg' % k: RED for k in range(3)})
+            store = L.Store(os.path.join(tmp, 'data'))
+            books = {b.title: b for b in store.apply_scan(L.scan([page(root)]), [page(root)])}
+            store.set_date(books['甲 01'].path, '2001-05')
+            store.set_date(books['甲 02'].path, '2020')
+            store.set_date(books['乙 01'].path, '2010-01-02')
+            shelves = L.build_shelves(list(books.values()))
+            self.assertEqual([s.name for s in L.by_date(shelves, store.dates)], ['甲', '乙', '丙'])
+            self.assertEqual({s.name: s.released for s in L.set_released(shelves, store.dates)},
+                             {'甲': '2001-05', '乙': '2010-01-02', '丙': ''})
+            store.set_date(books['乙 01'].path, '2000-01-02')
+            self.assertEqual([s.name for s in L.by_date(shelves, store.dates, True)], ['乙', '甲', '丙'])
+            store.set_date(books['乙 01'].path, '')
+            os.rename(os.path.join(root, '甲', '甲 01'), os.path.join(root, '甲', '別 01'))
+            store.close()
+            store = L.Store(os.path.join(tmp, 'data'))
+            self.assertEqual(len(store.dates), 2)
+            old = store.load()
+            moved = L.Book(old[0].path + 'x', *old[0].row()[1:])
+            store.set_date(old[0].path, '1999')
+            store.set_skip(old[0].path, True)
+            store._carry(old[0], moved)
+            self.assertEqual((moved.path in store.skips, old[0].path in store.skips), (True, False))
+            self.assertEqual((store.dates.get(moved.path), old[0].path in store.dates), ('1999', False))
+            store.close()
+
+
+class Titles(unittest.TestCase):
+    """本の題名も見る照合と、ウィキペディアの書誌情報。"""
+
+    @staticmethod
+    def record(title, volume, date, label='文庫'):
+        return {'title': title, 'sub': '', 'volume': volume, 'label': label, 'publisher': '社', 'authors': ['作者'], 'date': date}
+
+    def test_side_story(self):
+        """1つの棚に本編と「SS」がある。巻数のない本は1巻、「99.9」は番外の巻。"""
+        import biblio as B
+        r = self.record
+        records = [r('甲作品', '', '2013-03'), r('甲作品', '2', '2013-09'), r('甲作品', '3', '2014-08'), r('甲作品99.9', '', '2023-11'),
+                   r('甲作品SS', '', '2023-11'), r('甲作品SS', '2', '2024-11'), r('甲作品SS', '3', '2026-09')]
+        labels = ['1', '2', '3', '99.9', '甲作品SS', '2']
+        names = ['甲作品1', '甲作品2', '甲作品3', '甲作品99.9', '甲作品SS', '甲作品ＳＳ２']
+        main, side = B.editions(records, '甲作品', labels, names)
+        self.assertEqual(main['dates'], ['2013-03', '2013-09', '2014-08', '2023-11', None, None])
+        self.assertEqual((side['dates'], side['part']), ([None] * 4 + ['2023-11', '2024-11'], True))
+        self.assertFalse(main['part'])
+
+    def test_first_volume(self):
+        import biblio as B
+        r = self.record
+        found, = B.editions([r('甲公式ファンブック', '', '2025-01'), r('甲公式ファンブック', '2', '2026-01')], '甲 ファンブック',
+                            ['公式ファンブック - 社 & 作者', '2'], ['甲公式ファンブック - 社 & 作者', '甲公式ファンブック（２） - 社 & 作者'])
+        self.assertEqual((found['dates'], found['part']), (['2025-01', '2026-01'], False))
+        # 2巻より後の日付なら、1巻ではない
+        found, = B.editions([r('甲', '', '2027-01'), r('甲', '2', '2026-01')], '甲', ['1', '2'])
+        self.assertEqual(found['found'], {'2': '2026-01'})
+        # 題名が本の名前にない棚は、これまでどおり巻数だけで合わせる
+        found, = B.editions([r('甲完全版', '1', '2002-01'), r('甲完全版', '2', '2002-02')], '甲', ['1', '2'], ['甲 1', '甲 2'])
+        self.assertEqual(len(found['found']), 2)
+        self.assertIsNone(B.after_title('甲99.9', '甲99'))
+
+    def test_wikipedia(self):
+        import biblio as B
+        import wikipedia as W
+        source = """
+== 書誌情報 ==
+=== 小説 ===
+* 作者（著）・絵師（イラスト{{Efn2|8巻まで}}）、旧社→社〈甲文庫〉、既刊4巻
+** 『甲作品』2013年3月10日初版発行（同日発売<ref>{{Cite web|title=『乙』2000年1月1日発売}}</ref>）、{{ISBN|1}}
+** 『甲作品2』2014年1月10日初版発行（12月28日発売）
+** 『甲作品SS』2023年11月10日発売
+=== 漫画 ===
+* [[人物|画家]] 『甲作品』 [[社]]〈[[雑誌#欄|コミックス]]〉、全2巻
+*# 「副題」2004年4月7日第1刷発行（4月2日発売<ref name="a" />）
+*#* 限定版 同日発売
+*# 2004年7月2日発売
+=== 新装版 ===
+{| class="wikitable"
+|+ 画家『甲作品 新装版』社〈新コミックス〉、全2巻
+! 巻数 !! 発売日 !! ISBN
+|-
+! 1
+| 2018年6月27日<ref>x</ref> || {{ISBNT|1}}
+|-
+! 2
+| style="color:red" | 2019年1月26日 || {{ISBNT|2}}
+|}
+== 映像 ==
+{| class="wikitable"
+! 巻 !! 発売日 !! 規格品番
+|-
+| 1 || 2020年1月1日 || A-1
+|}
+"""
+        records = W.read(source, '甲作品 (漫画)')
+        self.assertEqual([(r['title'], r['label'], r['volume'], r['date']) for r in records], [
+            ('甲作品', '甲文庫', '', '2013-03-10'), ('甲作品', '甲文庫', '2', '2013-12-28'), ('甲作品SS', '甲文庫', '', '2023-11-10'),
+            ('甲作品', 'コミックス', '1', '2004-04-02'), ('甲作品', 'コミックス', '2', '2004-07-02'),
+            ('甲作品 新装版', '新コミックス', '1', '2018-06-27'), ('甲作品 新装版', '新コミックス', '2', '2019-01-26')])
+        self.assertEqual((records[0]['publisher'], records[0]['authors'], records[3]['authors']), ('社', ['作者'], ['画家']))
+        self.assertEqual(B.editions(records, '甲作品', ['1', '2'])[0]['found'].keys(), {'1', '2'})
+        # 見出しのない表は、記事の名前を題名にする。映像の表は読まない
+        table = '{|\n!巻!!初版発刊日付\n|-\n!1\n|第一集||2005年9月16日\n|}\n'
+        self.assertEqual([(r['title'], r['date']) for r in W.read('== 単行本 ==\n' + table, '乙 (漫画)')], [('乙', '2005-09-16')])
+        self.assertEqual(W.read('== 放送 ==\n' + table, '乙'), [])
+        page = {'query': {'pages': [{'title': '甲作品', 'revisions': [{'slots': {'main': {'content': source}}}]}, {'title': '甲作品 (漫画)', 'missing': True}]}}
+        W._kept.clear()
+        with mock.patch.object(W, '_ask', return_value=page) as ask:
+            self.assertEqual((len(W.search('甲作品')[0]), W.search('甲作品')[1], ask.call_count), (7, ['甲作品'], 1))
+        with mock.patch.object(W, '_ask', return_value={'batchcomplete': True}) as ask:
+            self.assertEqual((W.search('ない作品'), ask.call_count), (([], []), 2))
+        W._kept.clear()
+
+
+class Upcoming(unittest.TestCase):
+    """これから出る巻。"""
+
+    @staticmethod
+    def record(title, volume, date, label='甲コミックス', authors=('作者',), sub=''):
+        return {'title': title, 'sub': sub, 'volume': volume, 'label': label, 'publisher': '社', 'authors': list(authors), 'date': date}
+
+    def test_plans(self):
+        import upcoming as U
+        r = self.record
+        edition = {'title': '甲', 'sub': '', 'label': '甲・コミックス', 'publisher': '社', 'volumes': {'1': '2025-01', '2': '2026-06-10', '3': ''}}
+
+        def plans(*records, author='作者', **k):
+            return U.plans({**edition, **k}, author, records, '2026-12')
+        self.assertEqual(plans(r('甲', '4', '2027-02'), r('甲', '4', '2027-02-09'), r('甲', '3', '2026-12-20'), r('甲', '5', '2027-05')),
+                         {'3': '2026-12-20', '4': '2027-02-09', '5': '2027-05'})
+        # 別の題名、もう出た巻の特装版、番号の離れた版、番号のない本
+        self.assertEqual(plans(r('続・甲', '4', '2027-02'), r('甲', '2', '2027-01'), r('甲', '14', '2027-02'), r('甲', '', '2027-02'), r('甲', '4', '')), {})
+        # レーベルが違うときは、作者も同じで、ちょうど次の巻だけ
+        self.assertEqual(plans(r('甲', '4', '2027-02', 'KC')), {'4': '2027-02'})
+        self.assertEqual(plans(r('甲', '5', '2027-02', 'KC'), r('甲', '4', '2027-02', '文庫', ['作者', '別の人'])), {})
+        self.assertEqual(plans(r('甲', '4', '2027-02', 'KC'), author=''), {})
+        self.assertEqual(plans(r('小説　甲5', '', '2027-02-12'), title='小説 甲', volumes={'4': '2026-01'}), {'5': '2027-02-12'})
+        self.assertEqual(plans(r('甲', '1', '2027-02'), volumes={'': '2020'}), {})
+
+    def test_recognize(self):
+        """今の発売日とほぼ同じ版だけに、記録を付ける。"""
+        import upcoming as U
+        r = self.record
+        records = [r('甲', str(v), '201%d-03-10' % v) for v in (1, 2, 3, 4, 5, 6)] + [r('甲', str(v), '202%d-03-10' % v, '文庫') for v in (1, 2, 3)]
+
+        def found(*dates, records=records):
+            with mock.patch.object(U.wikipedia, 'search', return_value=(records, ['甲'])):
+                labels = [str(i + 1) for i in range(len(dates))]
+                e = U.recognize('甲', labels, ['甲 ' + v for v in labels], dates)
+                return e and (e['label'], len(e['volumes']), e['source'])
+        self.assertEqual(found('2011-03', '2012-04', '2013'), ('甲コミックス', 6, 'wikipedia'))      # 1か月の違いは同じ
+        self.assertEqual(found('2021-03', '', '2023-03-10'), ('文庫', 3, 'wikipedia'))
+        self.assertIsNone(found('2011-03', '2015-04', '2019'))
+        self.assertIsNone(found('', ''))
+        self.assertEqual(found('2011-03'), ('甲コミックス', 6, 'wikipedia'))
+        self.assertIsNone(found('2011-03', '2012-03', records=records + [r('甲', str(v), '201%d-04' % v, '別') for v in (1, 2)]))      # 決まらない
+        self.assertIsNone(found('2011-03', records=[]))
+
+    def test_batches(self):
+        import upcoming as U
+        titles = ['題%d' % i for i in range(10)] + ['A B', '題1', '甲"?']
+        self.assertEqual([len(b) for b in U.batches(titles)], [8, 3, 1])
+        self.assertEqual(U.batches(titles)[-1], ['A B'])
+        with mock.patch.object(biblio, '_get', return_value=b''), mock.patch.object(biblio, 'read', return_value=(0, [])):
+            U.ask(['甲', '乙'], '2026-12')
+            U.ask(['A B'], '2026-12')
+            self.assertEqual([c.args[0] for c in biblio._get.call_args_list], [
+                'title any "甲 乙" AND from="2026-12" AND dpid="jpro-book"', 'title="A B" AND from="2026-12" AND dpid="jpro-book"'])
+
+    def test_record(self):
+        """見つけた予定は、版の全巻と合わせて使い、版を選び直しても残る。"""
+        import missing as M
+        import upcoming as U
+        old = {'title': '甲', 'sub': '', 'label': 'L', 'volumes': {'1': '2025-01', '2': '2026-06'}, 'plans': {'3': '2026-11', '4': '2027-01'}}
+        new = U.merged(old, {'5': '2027-03'}, '2026-12', 1000)
+        self.assertEqual((new['plans'], new['checked']), ({'3': '2026-11', '5': '2027-03'}, 1000))      # 出た巻は残し、なくなった予定は消す
+        self.assertEqual(M.volumes_of(new), {'1': '2025-01', '2': '2026-06', '3': '2026-11', '5': '2027-03'})
+        again = U.carried(new, {**old, 'plans': {}, 'volumes': {'1': '2025-01', '2': '2026-06', '3': '2026-11-20'}})
+        self.assertEqual(M.volumes_of(again)['3'], '2026-11-20')
+        self.assertEqual(again['plans'], {'5': '2027-03'})
+        other = {**old, 'label': '文庫'}
+        self.assertIs(U.carried(new, other), other)
+        import time
+        now = time.mktime((2026, 12, 25, 0, 0, 0, 0, 0, 0))
+        self.assertTrue(U.running(old, now))
+        self.assertEqual([U.just_checked({**old, 'checked': now - ago}, now) for ago in (60, 86400)], [True, False])
+        self.assertFalse(U.running({'volumes': {'1': '2019-01', '2': ''}}, now))
+
+
+class Labels(unittest.TestCase):
+    def test_filled(self):
+        """レーベルが途中で変わった作品。抜けた巻と、出し直しの日付になった巻だけを補う。"""
+        import biblio as B
+
+        def found(new, old, **other):
+            base = {'title': '甲', 'sub': '', 'publisher': '社', 'authors': ['作者']}
+            records = [{**base, 'label': '新', 'volume': str(v), 'date': d} for v, d in new.items()] + [
+                {**base, 'label': '旧', 'volume': str(v), 'date': d, **other} for v, d in old.items()]
+            return [e['volumes'] for e in B.editions(records, '甲', ['1', '2', '3', '4', '5'])]
+        new = {2: '2010-02', 3: '2015-08', 4: '2011-02', 5: '2012-02'}
+        both, = found(new, {1: '2009-08', 3: '2010-07', 4: '2011-02'})
+        self.assertEqual(both, {'1': '2009-08', '2': '2010-02', '3': '2010-07', '4': '2011-02', '5': '2012-02'})
+        for old, other in (({1: '2009-08', 3: '2010-07'}, {'authors': ['別の人']}), ({1: '2009-08', 3: '2010-07'}, {'publisher': '別の社'}),
+                           ({3: '2010-07'}, {}),                                # 補う巻がない
+                           ({1: '2009-08', 6: '2013-01'}, {}),                  # 先の巻がある
+                           ({1: '2016-08', 3: '2010-07'}, {})):                 # 順に並ばない
+            self.assertEqual(len(found(new, old, **other)), 2, (old, other))
+        # 1巻の抜けた文庫版と、元の版は混ぜない
+        reissue = {v: '20%02d-01' % (10 + v) for v in (2, 3, 4, 5)}
+        self.assertEqual(len(found(reissue, {v: '199%d-01' % v for v in (1, 2, 3, 4)})), 2)
+
+
+    def test_reprint(self):
+        """増刷の本しか登録されていない巻。増刷の年を発売日にせず、ほかの巻はまとめる。"""
+        import biblio as B
+        for printed, issued, date in (('2018.11 (第20刷)', '2018', ''), ('2018.11 (第1刷)', '2018', '2018-11'), ('2018.11 (初刷)', '2018', '2018-11'),
+                                      ('1990.8 (2018.11第20刷)', '1990', '1990'), ('2018.11 (第21刷)', '2018', ''), ('1990.8', '1990', '1990-08')):
+            self.assertEqual(B._issued([printed], [issued]), date, printed)
+        self.assertEqual(B._issued([], ['1990']), '1990')
+        self.assertEqual(B._issued(['2018.11 (第20刷)', '1990.8'], ['2018']), '1990-08')
+
+        def found(main, other):
+            base = {'title': '甲', 'sub': '', 'publisher': '社', 'authors': ['作者']}
+            records = [{**base, 'label': name, 'volume': str(v), 'date': d} for name, items in (('新', main), ('旧', other)) for v, d in items.items()]
+            return B.editions(records, '甲', list('123456'))
+        main = {1: '2010-01', 2: '2010-03', 3: '', 4: '2010-07', 6: '2010-11'}
+        best, = found(main, {5: '2010-09'})
+        self.assertEqual((len(best['volumes']), best['volumes']['3'], best['volumes']['5']), (6, '', '2010-09'))
+        self.assertEqual(B.undated(best['volumes'], list('1234567')), [('3', '2010-03', '2010-07')])
+        best, = found(main, {3: '2010-05', 5: '2010-09'})       # 分からない巻も補う
+        self.assertEqual(best['volumes']['3'], '2010-05')
+        self.assertEqual(len(found(main, {5: ''})), 2)
+        self.assertEqual(len(found(main, {5: '2015-09'})), 2)
+        one = {'title': '甲', 'label': '新', 'publisher': '社', 'sub': '', 'author': '作者', 'volumes': {str(v): d for v, d in main.items()}}
+        two = {**one, 'title': 'こう', 'volumes': {'5': '2010-09'}}
+        self.assertTrue(B.continues(one, two))
+        self.assertFalse(B.continues({**one, 'volumes': {**one['volumes'], '2': ''}}, two))     # 分からない巻が多い
+
+    def test_scattered(self):
+        """作者の書き方が巻ごとに違う作品。発売日が巻の順に並ぶところだけを集める。"""
+        import biblio as B
+
+        def r(volume, date, *authors, label='社コミックス'):
+            return {'title': '甲', 'sub': '', 'label': label, 'publisher': '社', 'authors': list(authors), 'volume': str(volume), 'date': date}
+        main = [r(1, '1985', '原', '画'), r(2, '1985', '原', '画'), r(4, '1985-08', '原', '画')]
+        reissue = [r(v, '199%d-01' % v, '原', '画', label='') for v in (1, 2, 3, 4, 5, 6)]
+        rest = [r(3, '1985-06', '画'), r(5, '1986-01', '原', label=''), r(6, '1986'), r(7, '1987')]
+        labels = list('1234567')
+
+        def volumes(records):
+            return sorted((e['volumes'] for e in B.editions(records, '甲', labels)), key=lambda v: v.get('1', '9'))
+        first, second = volumes(main + reissue + rest)
+        self.assertEqual(first, {'1': '1985', '2': '1985', '3': '1985-06', '4': '1985-08', '5': '1986-01', '6': '1986', '7': '1987'})
+        self.assertEqual(second, {str(v): '199%d-01' % v for v in (1, 2, 3, 4, 5, 6)})      # 早い日付に置き換わらない
+        for wrong in (r(3, '1985-06', '別人'), r(3, '1990', '画'), r(3, '1985-06', '画', label='別'), r(5, '1980')):
+            self.assertIn({'1': '1985', '2': '1985', '4': '1985-08'}, volumes(main + [wrong]), wrong)
+
+    def test_search_kept(self):
+        """同じ検索は、2回目から問い合わせない。途中でやめた結果は覚えない。"""
+        asked = []
+
+        def reply(query, start):
+            asked.append(start)
+            return ndl(*[('甲', str(i), '社', '2020') for i in range(3)])
+        with mock.patch.object(biblio, '_get', reply), mock.patch.dict(biblio._kept, clear=True):
+            self.assertEqual(biblio.search('甲', stopped=lambda: True)[0], [])
+            first = biblio.search('甲')
+            first[0].clear()
+            self.assertEqual(len(biblio.search('甲')[0]), 3)
+            biblio.search('甲', digital=True)
+        self.assertEqual(asked, [1, 1])
+
+    def test_unmarked(self):
+        """1冊だけ「完全版」と書かれずに登録された作品。"""
+        import biblio as B
+
+        def record(volume, date, sub='完全版', label='社コミックス'):
+            return {'title': '甲', 'sub': sub, 'label': label, 'publisher': '社', 'authors': ['作者'], 'volume': str(volume), 'date': date}
+        first = [record(1, '2002-12'), record(2, '2003-01'), record(4, '2003-02')]
+        old = [record(v, '198%d-01' % v, '') for v in (1, 2, 3, 4, 5)]
+        labels, asked = list('1234'), []
+
+        def search(title, author='', digital=False, **more):
+            asked.append((title, author))
+            return first + old + [record(3, '2003-01', '')], 9
+        with mock.patch.object(B, 'search', search):
+            found = B.search_more(first, '甲完全版', labels)
+        self.assertEqual((asked, len(found)), ([('甲', '作者')], 6))
+        best = B.editions(first + found, '甲完全版', labels)[0]
+        self.assertEqual((best['sub'], best['exact'], best['found']), ('完全版', True, {'1': '2002-12', '2': '2003-01', '3': '2003-01', '4': '2003-02'}))
+        for wrong in (old, [record(3, '2003-01', '', '別のレーベル')], [record(3, '2003-01', ''), record(3, '2003-02', '')],
+                      [record(5, '2003-03', '')]):        # 元の版・別のレーベル・決められない・最後の巻の先
+            self.assertEqual(set(next(e for e in B.editions(first + wrong, '甲完全版', labels) if e['sub'])['volumes']), set('124'))
+
+
+class Index(unittest.TestCase):
+    """「あ か さ …」と年代のボタン。"""
+
+    def test_letters(self):
+        def shelf(key, name, kana='', reading='', parent=''):
+            s = L.Series(key, name, kana).read_as({key.split('/', 1)[1]: reading})
+            s.parent_key, s.child = parent, bool(parent)
+            return s
+        shelves = [shelf('1/a', 'ガヴリール'), shelf('1/a//1', 'いの話', parent='1/a'), shelf('1/b', '銀魂', reading='ぎんたま'),
+                   shelf('1/c', '銀河', kana='ぎ'), shelf('1/d', 'BLEACH'), shelf('1/e', '「っぽい」'), shelf('1/f', '銀'), shelf('1/g', '20世紀少年')]
+        self.assertEqual(L.index_letters(shelves, shelves), ['か', '', 'き', 'き', 'b', 'つ', '', '2'])
+        heading = L.Series('1/b', '銀魂', '')
+        heading.heading, heading.group = 1, shelves[2].group
+        self.assertEqual(L.index_letters([heading], shelves), ['き'])       # 本がすべて子棚にある作品。読みは元の棚にある
+        self.assertEqual((L.index_row(0), L.index_row(10)), ('あいうえお', ''))
+
+    def test_dates(self):
+        def shelf(key, *paths, parent=''):
+            s = L.Series(key, key, '')
+            s.parent_key, s.child = parent, bool(parent)
+            s.books = [L.Book(p, 'archive', p, key, key, '', 0, 0) for p in paths]
+            return s
+        shelves = [shelf('1/a', 'a1', 'a2'), shelf('1/a//1', 'a3', parent='1/a'), shelf('1/b', 'b1')]
+        dates = {'a1': '1985', 'a2': '1986-05', 'a3': '1991-01'}
+        self.assertEqual(L.index_dates(shelves, dates), ['1991-01', None, ''])
+        self.assertEqual(L.index_dates(shelves, dates, True), ['1985', None, ''])
+
+
+class Missing(unittest.TestCase):
+    """足りない巻と、発売日を取得していない本。"""
+
+    @staticmethod
+    def shelf(key, *labels, parent=''):
+        s = L.Series(key, key, '')
+        s.parent_key, s.child = parent, bool(parent)
+        for v in labels:
+            order, label = L.parse_volume('甲 ' + v, '甲')
+            s.books.append(L.Book('%s/%s' % (key, v), 'archive', v, '1/甲', '甲', '', 0, 0))
+            s.books[-1].order, s.books[-1].label = order, label
+        return s
+
+    def test_lacking(self):
+        import missing as M
+        volumes = {'1': '2020-01', '2': '2020-05', '3上': '2020-09', '3下': '2020-10', '4': '', '5': '2027-02', '6': '2027', '': '2020', '外伝': '2020', '0': '2019'}
+        self.assertEqual(M.lacking(volumes, M.owned(['1', '3前']), '2026-12-25'), (['2', '3下', '4'], [('5', '2027-02'), ('6', '2027')]))
+        self.assertEqual(M.lacking(volumes, M.owned(['1～3']), '2027-02-10'), (['4', '5', '6'], []))        # 発売月になったら足りない巻
+        self.assertEqual(M.lacking({'3': '2020'}, M.owned(['3上']), '2026-12-25'), ([], []))
+        self.assertEqual(M.gaps(M.owned(['3', '4', '7', '9上', '外伝'])), ['5', '6', '8'])
+        self.assertEqual(M.gaps(M.owned(['外伝'])), [])
+        self.assertEqual(M.ranges(['1', '2', '4', '5', '6', '8上', '9']), '1、2、4～6、8上、9')
+
+    def test_children(self):
+        """子棚に分けた巻は、足りないと数えない。部ごとに1巻から始まる子棚は、別に数える。"""
+        import missing as M
+        main, part = self.shelf('1/甲', '1', '2', '5'), self.shelf('1/甲//1', '3', parent='1/甲')
+        again = self.shelf('1/甲//2', '1', '4', parent='1/甲')
+        shelves, dates = [main, part, again], {}
+        edition = {'volumes': {str(i): '2020-0%d' % i for i in range(1, 7)}}
+        self.assertEqual(M.lack_of(main, shelves, edition, dates).volumes, ['4', '6'])
+        self.assertEqual(M.lack_of(part, shelves, edition, dates).volumes, ['6'])
+        self.assertEqual(M.lack_of(main, shelves, None, dates)[1:], (['4'], [], False))
+        dates['1/甲//2/4'] = '2020-04'
+        self.assertEqual(M.lack_of(main, shelves, edition, dates).volumes, ['6'])       # 発売日が同じなら同じ巻
+        dates['1/甲//1/3'] = '1999-01'
+        self.assertEqual(M.lack_of(main, shelves, edition, dates).volumes, ['3', '6'])
+
+    def test_undated_and_fill(self):
+        import missing as M
+        one, two = self.shelf('1/甲', '1', '2', '3'), self.shelf('1/乙', '1')
+        editions = {'甲': {'volumes': {'1': '2020-01', '2': '2020-02', '3': ''}}}
+        dates = {'1/甲/1': '2020-01'}
+        self.assertEqual([(x.shelf.key, x.labels) for x in M.undated([one, two], editions, dates)], [('1/甲', ['2', '3']), ('1/乙', ['1'])])
+        def left(**k):
+            return [(x.shelf.key, x.labels, x.state) for x in M.undated([one, two], editions, dates, **k)]
+        # 無視する棚と本
+        self.assertEqual(left(skip_works={'乙': True}, skips={'1/甲/2': True}), [('1/甲', ['3'], '調べた版に、発売日の登録がない巻')])
+        self.assertEqual(left(skip_works={'乙': True}, skips={'1/甲/2': True}, skipped=True), [('1/甲', ['2'], '本を無視'), ('1/乙', ['1'], '棚ごと無視')])
+        everything = {b.path for s in (one, two) for b in s.books}
+        self.assertEqual(M.fill([one, two], editions, dates, everything), {'1/甲/2': '2020-02'})
+        self.assertEqual(M.fill([one, two], editions, dates, {'1/甲/3'}), {})
+
+    def test_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = L.Store(tmp)
+            store.set_edition('甲', {'volumes': {'1': '2020'}})
+            store.close()
+            store = L.Store(tmp)
+            self.assertEqual(store.editions, {'甲': {'volumes': {'1': '2020'}}})
+            store.set_edition('甲', None)
+            store.close()
+            store = L.Store(tmp)
+            self.assertEqual(store.editions, {})
+            store.close()
+
+    def test_chosen(self):
+        def e(label, **volumes):
+            return {'title': '甲', 'sub': '', 'label': label, 'publisher': '社', 'volumes': {k[1:]: v for k, v in volumes.items()}}
+        found = [e('通常', _1='2020', _2='2021'), e('文庫', _1='2022', _2='2023')]
+        self.assertEqual(biblio.chosen(found, {**found[1], 'volumes': {}}, {}), 1)
+        self.assertIsNone(biblio.chosen(found, {**found[1], 'label': '別'}, {}))
+        self.assertEqual(biblio.chosen(found, None, {'1': '2022', '2': '2023', '3': ''}), 1)
+        self.assertIsNone(biblio.chosen(found, None, {'1': '2022'}))
+        self.assertEqual(biblio.chosen(found, None, {'1': '2022-05-01', '2': '2023-01'}), 1)        # 細かさだけの違い
+        self.assertIsNone(biblio.chosen(found, None, {'1': '2022', '2': '2021'}))
+        self.assertIsNone(biblio.chosen([found[0], found[0]], None, {'1': '2020', '2': '2021'}))
+
+    def test_root_choice(self):
+        import add_books as A
+        p = page('X:/a', 'X:/b')
+        root = A.Choice('登録', 'X:/a')
+        found = [A.Choice('棚', 'X:/a/甲', [['k', '甲']]), A.Choice('新規', 'X:/a', new=True), root, A.Choice('登録', 'X:/b')]
+        self.assertEqual([A.root_choice(found, p), A.root_choice(found, p, 'X:/b/乙')], [2, 3])
+        found = [A.Choice('棚に表示', 'X:/a', [['k', '甲']])]
+        self.assertEqual((A.root_choice(found, p), found[1].names, len(found)), (1, None, 2))
+        self.assertIsNone(A.root_choice([], p))
+
+
+class Pack(unittest.TestCase):
+    """フォルダの本を zip にまとめる。"""
+
+    def setUp(self):
+        import pack
+        self.pack = pack
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = temp.name
+        self.root = os.path.join(self.tmp, 'c')
+        for work, n in (('[さ]作品', 3), ('別作', 2)):
+            for i in range(n):
+                write_folder(os.path.join(self.root, work, '%s 第%d巻' % (work[-2:], i + 1)), {'%d 頁.jpg' % k: RED + bytes([i, k]) for k in range(3)})
+
+    def folder(self, *names):
+        return os.path.join(self.root, *names)
+
+    def test_make_and_check(self):
+        folder = self.folder('別作', '別作 第1巻')
+        write_folder(os.path.join(folder, 'おまけ', '空'), {})
+        write_folder(os.path.join(folder, 'おまけ'), {'読んで.txt': b'x'})
+        write_folder(folder, {'Thumbs.db': b'x'})
+        os.utime(os.path.join(folder, '0 頁.jpg'), (0, 0))      # zip で表せない古い日時
+        size = []
+        files, empty = self.pack.make_zip(folder, size.append)
+        self.assertEqual((sorted(files), empty), (['0 頁.jpg', '1 頁.jpg', '2 頁.jpg', 'おまけ/読んで.txt'], ['おまけ/空/']))
+        self.assertEqual(sum(size), 2 * sum(s for s, _ in files.values()))
+        with zipfile.ZipFile(folder + '.zip') as z:
+            self.assertEqual({i.compress_type for i in z.infolist()}, {zipfile.ZIP_STORED})
+            self.assertEqual(z.read('1 頁.jpg'), RED + bytes([0, 1]))
+        self.assertTrue(os.path.isdir(folder))
+        self.assertEqual(sorted(covers.open_named(folder + '.zip').names), sorted(files))
+        with self.assertRaises(self.pack.PackError):        # 上書きしない
+            self.pack.make_zip(folder)
+
+    def test_failures_keep_the_folder(self):
+        folder, pack = self.folder('別作', '別作 第1巻'), self.pack
+        before = sorted(os.listdir(os.path.dirname(folder)))
+
+        def untouched():
+            self.assertEqual(sorted(os.listdir(os.path.dirname(folder))), before)
+            self.assertEqual(len(os.listdir(folder)), 3)
+        with self.assertRaises(pack.Stopped):
+            pack.make_zip(folder, stopped=lambda: True)
+        untouched()
+        real = pack.zipfile.ZipFile.open
+
+        def broken(z, name, mode='r', **more):      # 書いたものと違う内容が読める
+            return io.BytesIO(b'bad') if mode == 'r' else real(z, name, mode, **more)
+        with mock.patch.object(pack.zipfile.ZipFile, 'open', broken), self.assertRaises(pack.PackError):
+            pack.make_zip(folder)
+        untouched()
+        with mock.patch.object(pack.shutil, 'disk_usage', return_value=mock.Mock(free=10)), self.assertRaises(pack.PackError):
+            pack.make_zip(folder)
+        untouched()
+        result = pack.make_zip(folder)
+        with mock.patch.object(pack.trash, 'move', return_value=False), self.assertRaises(pack.PackError):
+            pack.replace(folder, result)        # ごみ箱へ移せない
+        untouched()
+        result = pack.make_zip(folder)
+        write_folder(folder, {'9.jpg': RED})
+        with mock.patch.object(pack.trash, 'move') as move, self.assertRaises(pack.PackError):
+            pack.replace(folder, result)        # 作った後に増えた
+        self.assertFalse(move.called)
+        self.assertFalse(os.path.exists(folder + '.zip'))
+        result = pack.make_zip(folder)
+
+        def half(path):
+            os.remove(os.path.join(path, '9.jpg'))
+            return False
+        with mock.patch.object(pack.trash, 'move', half), self.assertRaises(pack.PackError):
+            pack.replace(folder, result)
+        self.assertTrue(os.path.exists(folder + '.zip'))    # 一部だけ消えたときは、そろっている zip を残す
+
+    def test_problem_and_plan(self):
+        write_folder(self.folder('並び', '甲 第1巻'), {'%d.jpg' % k: RED for k in range(3)})
+        write_folder(self.folder('並び', '乙作', '乙 第1巻'), {'%d.jpg' % k: RED for k in range(3)})
+        with open(self.folder('別作', '別作 第2巻.epub'), 'wb') as f:
+            f.write(b'x')
+        books = {b.title: b for b in L.scan([page(self.root)], hide_extracted=True).books}
+        problem = self.pack.problem
+        self.assertEqual(problem(next(b for b in books.values() if b.series_name == '作品'), books.values()), '')
+        self.assertIn('epub', problem(books['別作 第2巻'], books.values()))
+        self.assertIn('別の作品', problem(books['甲 第1巻'], books.values()))
+        self.assertEqual(problem(books['甲 第1巻'], books.values(), {1}), '')      # 同人誌モードの本棚
+        some = [b for b in books.values() if b.series_name == '作品']
+        with mock.patch.object(self.pack, 'bin_used', return_value=0):
+            with mock.patch.object(self.pack.trash, 'bin_problem', side_effect=lambda p, size: '' if size < 2500 else 'x'), \
+                    mock.patch.object(self.pack, 'listing', return_value=({'a': (1000, 0)}, [])):
+                ready, refused = self.pack.plan(some, some)
+        self.assertEqual((len(ready), len(refused)), (2, 1))        # ごみ箱に入りきる分だけ
+        self.assertIsNone(self.pack.plan(some, some, lambda i: False))
+
+    def test_records_follow(self):
+        pages = [page(self.root)]
+        store = L.Store(os.path.join(self.tmp, 'data'))
+        self.addCleanup(store.close)
+        books = store.apply_scan(L.scan(pages), pages)
+        by = {b.title: b for b in books}
+        old = by['別作 第1巻']
+        path = old.path + '.zip'
+        store.set_place(path, ['x', '9'])       # 前にあった同じ名前の zip の記録
+        store.set_date(old.path, '2001-05')
+        store.set_read(old, True, 5)
+        store.set_cover_image(old, '1 頁.jpg')
+        store.set_plain_spine(old, True)
+        old.state, old.added, old.author = L.READY, 77, '人'
+        store.save_cover(old)
+        os.makedirs(os.path.dirname(store.thumb_path(old)), exist_ok=True)
+        with open(store.thumb_path(old), 'wb') as f:
+            f.write(b'thumb')
+        shelves = [(s.key, [s.label(b) for b in s.books]) for s in L.build_shelves(books)]
+
+        def check(b, thumb=True):
+            self.assertEqual((store.dates[path], store.reads[path], path in store.places, path in store.plain_spines),
+                             ('2001-05', 5, False, True))
+            self.assertEqual((store.covers[path], b.added, old.path in store.dates), ('1 頁.jpg', 77, False))
+            if thumb:
+                self.assertEqual((b.state, b.author, os.path.exists(store.thumb_path(b)), store.needs_look(b)),
+                                 (L.READY, '人', True, False))
+        with mock.patch.object(self.pack.trash, 'move', lambda p: os.path.exists(p) and not shutil.rmtree(p)):
+            self.pack.replace(old.path, self.pack.make_zip(old.path))
+        check(store.replaced(old, path, 'archive'))
+        after = store.apply_scan(L.scan(pages, insides=store.insides), pages)
+        check(next(b for b in after if b.path == path))
+        self.assertEqual([(s.key, [s.label(b) for b in s.books]) for s in L.build_shelves(after)], shelves)
+
+    def test_zipped_by_hand(self):
+        """自分で同じ名前の zip にして、フォルダを消したとき。"""
+        pages = [page(self.root)]
+        store = L.Store(os.path.join(self.tmp, 'data'))
+        self.addCleanup(store.close)
+        by = {b.title: b for b in store.apply_scan(L.scan(pages), pages)}
+        for name in ('別作 第1巻', '別作 第2巻'):
+            store.set_date(by[name].path, '200' + name[-2])
+            self.pack.make_zip(by[name].path)
+        store.apply_scan(L.scan(pages), pages)      # まだフォルダもある
+        self.assertEqual(len(store.dates), 2)
+        for name in ('別作 第1巻', '別作 第2巻'):
+            shutil.rmtree(by[name].path)
+        store.apply_scan(L.scan(pages), pages)
+        self.assertEqual(store.dates, {by[n].path + '.zip': '200' + n[-2] for n in ('別作 第1巻', '別作 第2巻')})
+
+    def test_twin_archive(self):
+        """解凍した後に残っている、同じ名前の書庫を使う。"""
+        pack, folder = self.pack, self.folder('別作', '別作 第1巻')
+        names = sorted(os.listdir(folder))
+
+        def use(path=folder):
+            return pack.use_twin(path, lambda n: None, lambda: False)
+        self.assertIsNone(use())
+        with zipfile.ZipFile(folder + '.zip', 'w', zipfile.ZIP_DEFLATED) as z:      # 外側のフォルダごと入っている
+            for n in names:
+                z.write(os.path.join(folder, n), '別作 第1巻/' + n)
+        path, before = use()
+        self.assertEqual(path, folder + '.zip')
+        with mock.patch.object(pack.trash, 'move', return_value=False), self.assertRaises(pack.PackError):
+            pack.replace(folder, before, path)
+        self.assertTrue(os.path.exists(path))       # 前からあった書庫は、失敗しても消さない
+        with mock.patch.object(pack.trash, 'move', lambda p: not shutil.rmtree(p)):
+            pack.replace(folder, before, path)
+        self.assertEqual((os.path.exists(folder), os.path.exists(path)), (False, True))
+        other = self.folder('別作', '別作 第2巻')
+        subprocess.run([os.path.join(os.environ['SystemRoot'], 'System32', 'tar.exe'), '-a', '-cf', other + '.7z',
+                        '-C', other, '.'], check=True)
+        self.assertEqual(use(other)[0], other + '.7z')
+        with open(os.path.join(other, '0 頁.jpg'), 'r+b') as f:        # 大きさは同じで中身が違う
+            f.write(b'zz')
+        with self.assertRaisesRegex(pack.PackError, '中身が違います'):
+            use(other)
+        write_folder(other, {'9.jpg': RED})
+        with self.assertRaisesRegex(pack.PackError, 'フォルダは4枚、書庫は3枚'):
+            use(other)
+        with open(other + '.7z', 'wb') as f:
+            f.write(b'broken')
+        with self.assertRaises(pack.ExtractError):
+            use(other)
+        self.assertTrue(os.path.isdir(other))
+
+    def test_settings_follow(self):
+        a, b = os.path.join('D:', os.sep, 'C', '甲 1'), os.path.join('D:', os.sep, 'C', '乙')
+        low = os.path.normcase
+        values = {'orders': {'k': [low('甲 1'), 'x', low(a)], 'other': ['甲 1']}, 'not_duplicates': [low(b) + '|' + low(a), 'z'],
+                  'pages': [{'works': [a, b], 'excludes': [b]}]}
+        new = self.pack.renamed_settings(values, 'k', a, a + '.zip')
+        self.assertEqual(new['orders'], {'k': ['甲 1.zip', 'x', low(a) + '.zip'], 'other': ['甲 1']})
+        self.assertEqual(new['not_duplicates'], ['|'.join(sorted([low(b), low(a) + '.zip'])), 'z'])
+        self.assertEqual(new['pages'], [{'works': [a + '.zip', b], 'excludes': [b]}])
+        self.assertEqual(self.pack.renamed_settings(values, 'none', r'D:\q', r'D:\q.zip'), {})
+
+
+class Lift(unittest.TestCase):
+    """深いフォルダの本を取り出す。"""
+
+    def setUp(self):
+        import lift
+        self.lift = lift
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp, self.root = temp.name, os.path.join(temp.name, 'c')
+
+    def book(self, *names):
+        write_folder(os.path.join(self.root, *names), {'%d.jpg' % k: RED + names[-1].encode() + bytes([k]) for k in range(3)})
+
+    def shelf(self, name='作品'):
+        self.pages = [page(self.root)]
+        return next(s for s in L.build_shelves(L.scan(self.pages).books) if s.name == name)
+
+    def test_names(self):
+        for n in (1, 2, 12):
+            self.book('[さ]作品', 'v01-15', 'Saku v%02d' % n)
+        for n in ('[人] 作品(9)', '[人] 作品(10)', '[人] 作品 2.5', '[人] 作品(12)', 'おまけ'):
+            self.book('[さ]作品', 'v01-15', 'v08-11b', n)
+        (home, deep, beside), = self.lift.groups(self.shelf().books)
+        self.assertEqual((os.path.basename(home), len(deep), len(beside)), ('v01-15', 5, 3))
+        names = {b.title: n for b, n in ((b, self.lift.suggest(deep, beside, '作品')[b.path]) for b in deep)}
+        self.assertEqual(names, {'[人] 作品(9)': 'Saku v09', '[人] 作品(10)': 'Saku v10', '[人] 作品 2.5': '[人] 作品 2.5',
+                                 '[人] 作品(12)': '[人] 作品(12)', 'おまけ': 'おまけ'})      # 12巻はもうある
+        self.assertEqual(self.lift.suggest(deep[1:2], beside[2:], '作品')[deep[1].path], 'Saku v09')      # 12巻しかなくても2桁
+        self.assertEqual(self.lift.suggest(deep[:2], [], '作?品')[deep[1].path], '作_品 第09巻')
+        problems = self.lift.name_problems
+        self.assertEqual(list(problems(home, [(deep[0], 'Saku v01'), (deep[1], 'a:b'), (deep[2], 'x'), (deep[3], 'X')]).values()),
+                         ['同じ名前がすでにあります', '使えない名前です', '同じ名前が2つあります'])
+        self.assertEqual(problems(home, [(deep[0], 'v08-11b')]), {})
+
+    def test_nothing_deep(self):
+        self.book('[さ]作品', '作品 1')
+        self.book('[さ]作品', '作品 1', '中')          # 1冊の中のフォルダは対象にしない
+        self.book('[さ]作品', '作品 2')
+        self.assertEqual(self.lift.groups(self.shelf().books), [])
+
+    def test_lift(self):
+        self.book('[さ]作品', '作品 1')
+        self.book('[さ]作品', '作品 2', '作品 2', '作品 2')      # 外側と同じ名前
+        self.book('[さ]作品', 'まとめ', '3')
+        self.book('[さ]作品', 'まとめ', '4')
+        self.book('[さ]作品', '作品 5', '作品 5')
+        work = os.path.join(self.root, '[さ]作品')
+        for path in (('まとめ', '3.zip'), ('作品 5', 'メモ.txt')):
+            with open(os.path.join(work, *path), 'wb') as f:
+                f.write(b'x')
+        store = L.Store(os.path.join(self.tmp, 'data'))
+        self.addCleanup(store.close)
+        shelf = self.shelf()
+        books = store.apply_scan(L.scan(self.pages), self.pages)
+        by = {b.title: b for b in books}
+        store.set_date(by['3'].path, '2003')
+        store.set_place(by['3'].path, [by['3'].series_key, ''])
+        (home, deep, beside), = self.lift.groups(shelf.books)
+        names = self.lift.suggest(deep, beside, '作品')
+        self.assertEqual([names[b.path] for b in deep], ['作品 2', '作品 3', '作品 4', '作品 5'])
+        items = self.lift.in_order([(b, names[b.path]) for b in deep], home)
+        self.assertEqual([n for _, n in items], ['作品 3', '作品 4', '作品 2', '作品 5'])
+        new, failed = {}, []
+        for b, name in items:
+            try:
+                path = self.lift.lift(by[b.title] if b.title in '34' else b, home, name)
+                new[name] = store.replaced(by[b.title], path, title=name)
+            except self.lift.LiftError as e:
+                failed.append((name, str(e)))
+        self.assertEqual([n for n, _ in failed], ['作品 5'])        # メモが残っているので、元のまま
+        self.assertEqual(sorted(os.listdir(work)), ['作品 1', '作品 2', '作品 3', '作品 3.zip', '作品 4', '作品 5'])
+        self.assertEqual(sorted(os.listdir(os.path.join(work, '作品 5'))), ['メモ.txt', '作品 5'])
+        self.assertEqual(len(os.listdir(os.path.join(work, '作品 2'))), 3)
+        path = os.path.join(work, '作品 3')
+        self.assertEqual((store.dates, list(store.places)), ({path: '2003'}, [path]))
+        after = {b.path: b for b in store.apply_scan(L.scan(self.pages), self.pages)}
+        self.assertEqual(len(after), 5)
+        self.assertEqual((after[path].added, after[path].order), (by['3'].added, by['3'].order))
+        self.assertEqual(store.dates, {path: '2003'})
+
+    def test_titles(self):
+        def names(work, books, base=None):
+            result = [L.Book(os.path.join('D:', os.sep, 'c', n), 'archive', L.split_tag(os.path.splitext(n)[0])[1], '1/name:x', work, '',
+                             0, 0) for n in books]
+            found = self.lift.by_title(result, base or work)
+            return [found[b.path] for b in result]
+        self.assertEqual(names('てーきゅう', ['Tekyuu v01.zip', '[ルーツ] てーきゅう(10).zip', 'v10.5.zip', 'v12 特装版.zip', 'おまけ.zip']),
+                         ['てーきゅう 第01巻', 'てーきゅう 第10巻', 'てーきゅう 第10.5巻', 'てーきゅう 第12巻 特装版', 'おまけ'])
+        # 同じ巻が2冊あれば片方だけ。すでにその名前の本を優先する
+        self.assertEqual(names('甲', ['甲 1.zip', '甲 第01巻.cbz', 'x 2.zip', 'y 2.zip']), ['甲 1', '甲 第01巻', '甲 第02巻', 'y 2'])
+        self.assertEqual(names('甲', ['甲 1上.zip', '甲 下巻.zip', '甲 01-05巻.zip', '甲 第3話.zip']), ['甲 第01巻 上', '甲 下巻', '甲 01-05巻', '甲 第3話'])
+        self.assertEqual(names('甲', ['甲 7.zip', '甲 100.zip']), ['甲 第007巻', '甲 第100巻'])
+        # 部ごとに1巻へ戻る作品
+        jojo = ['J 63.cbz', 'J 第6部 石の海 1.cbz', 'J 第7部 球 12.cbz']
+        self.assertEqual(names('J', jojo), ['J 第63巻', 'J 第6部 石の海 第01巻', 'J 第7部 球 第12巻'])
+        self.assertEqual(names('J', jojo[1:2] + ['2.cbz'], 'J 第6部 石の海'), ['J 第6部 石の海 第01巻', 'J 第6部 石の海 第02巻'])
+        shelf = L.Series('1/name:x//1', '第6部 石？', '')
+        shelf.child, shelf.parent = True, 'J: a'
+        self.assertEqual(self.lift.work_title(shelf), 'J： a 第6部 石？')
+        shelf.nested = True         # 元は別の作品だった子棚
+        self.assertEqual(self.lift.work_title(shelf), '第6部 石？')
+
+    def test_formats(self):
+        import naming as N
+        who = {'作者': '荒/木', '出版社': ''}
+
+        def name(form, title='甲 1', digits=2, series='甲', base='甲', credits=who):
+            b = L.Book(os.path.join('D:', os.sep, 'c', title + '.zip'), 'archive', title, '1/x', series, '', 0, 0)
+            return self.lift.by_title([b], base, form, digits, credits)[b.path]
+        self.assertEqual(name('[{作者}]{作品名} 第{巻}巻'), '[荒／木]甲 第01巻')
+        self.assertEqual(name('[{作者}] {作品名} 第{巻}巻', credits={}), '甲 第01巻')
+        self.assertEqual(name('({出版社}) [{作者}] {作品名} v{巻}'), '[荒／木] 甲 v01')
+        self.assertEqual(name('{作品名} {巻} - {作者}', credits={}), '甲 01')
+        self.assertEqual(name('{作品名} {巻}', digits=1), '甲 1')
+        self.assertEqual(name('{作品名} {巻}', '甲 120', 1), '甲 120')
+        self.assertEqual(name('{作品名} 第{巻}巻', '甲 1下 完全版'), '甲 第01巻 下 完全版')
+        self.assertEqual(name('{作品名} {版} 第{巻}巻{上下}', '甲 1下 完全版'), '甲 完全版 第01巻下')
+        self.assertEqual(name('[{作者}] {作品名} 第{巻}巻', '甲 下巻'), '[荒／木] 甲 下巻')
+        self.assertEqual(name('[{作者}] {作品名} 第{巻}巻', '20世紀少年 3', series='20世紀少年', base='20世紀少年'), '[荒／木] 20世紀少年 第03巻')
+        self.assertEqual(name('[{作者}]{作品名} 第{巻}巻', 'J 第6部 石 1', series='J', base='J 第6部 石'), '[荒／木]J 第6部 石 第01巻')
+        for form in N.PRESETS:
+            self.assertEqual(N.problem(form), '')
+            self.assertIn('07', name(form, '甲 7'))
+        self.assertIn('{巻}', N.problem('{作品名}'))
+        self.assertIn('題', N.problem('{題} {巻}'))
+        self.assertIn('組', N.problem('{作品名 {巻}'))
+        self.assertEqual([N.width_for(d, t) for d, t in ((2, 99), (2, 100), (1, 100), (3, 5))], [2, 3, 1, 3])
+
+    def test_rename_in_place(self):
+        self.book('[さ]作品', 'SAKU V1')
+        b, = self.shelf().books
+        self.assertEqual(self.lift.groups([b]), [])
+        (home, deep, beside), = self.lift.groups([b], True)
+        self.assertEqual((deep, beside), ([], [b]))
+        self.assertEqual(self.lift.name_problems(home, [(b, 'saku v1')]), {})        # 大文字と小文字だけ
+        path = self.lift.lift(b, home, 'saku v1')
+        self.assertEqual(os.listdir(home), ['saku v1'])
+        log = os.path.join(self.tmp, 'log.txt')
+        self.lift.record(log, b.path, path)
+        with open(log, encoding='utf-8') as f:
+            self.assertIn(b.path, f.read())
+
+    def test_keep_registered_folder(self):
+        self.book('[さ]作品', '作品 1')
+        self.book('[さ]作品', '登録', '作品 2')
+        (home, (b,), _), = self.lift.groups(self.shelf().books)
+        folder = os.path.dirname(b.path)
+        self.lift.lift(b, home, '作品 2', {os.path.normcase(folder)})
+        self.assertEqual(os.listdir(folder), [])
 
 
 if __name__ == '__main__':

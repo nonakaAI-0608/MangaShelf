@@ -12,6 +12,7 @@ import posixpath
 import re
 import struct
 import sys
+import time
 import zipfile
 from urllib.parse import unquote
 from xml.etree import ElementTree
@@ -71,6 +72,7 @@ def _libarchive():
                 ('archive_entry_pathname_w', ctypes.c_wchar_p, [p]),
                 ('archive_entry_pathname', ctypes.c_char_p, [p]),
                 ('archive_entry_size', ctypes.c_int64, [p]),
+                ('archive_entry_filetype', ctypes.c_ushort, [p]),
                 ('archive_read_data', ctypes.c_ssize_t, [p, ctypes.c_void_p, ctypes.c_size_t]),
                 ('archive_error_string', ctypes.c_char_p, [p]),
                 ('archive_read_free', ctypes.c_int, [p])):
@@ -88,8 +90,9 @@ class LibarchiveBook:
         self.lib = _libarchive()
         self.index, self.sizes = {}, {}
         for i, (_, name, size) in enumerate(self._entries()):
-            self.index.setdefault(name, i)
-            self.sizes.setdefault(name, size)
+            if self.is_file:
+                self.index.setdefault(name, i)
+                self.sizes.setdefault(name, size)
         self.names = list(self.index)
 
     def _entries(self):
@@ -116,6 +119,7 @@ class LibarchiveBook:
                     raw = lib.archive_entry_pathname(entry) or b''
                     name = raw.decode('cp932', 'replace')
                 count += 1
+                self.is_file = lib.archive_entry_filetype(entry) in (0, 0o100000)     # フォルダやリンクではないか
                 yield a, name.replace('\\', '/'), lib.archive_entry_size(entry)
         finally:
             lib.archive_read_free(a)
@@ -150,6 +154,22 @@ class LibarchiveBook:
         finally:
             entries.close()
         raise CoverError('画像を読めません')
+
+    def stream(self):
+        """先頭から順に (名前, 大きさ, 中身を少しずつ返すもの)。解凍に使う。"""
+        buf = ctypes.create_string_buffer(1 << 20)
+
+        def chunks(a):
+            while True:
+                n = self.lib.archive_read_data(a, buf, len(buf))
+                if n < 0:
+                    raise CoverError(self._message(a))
+                if n == 0:
+                    return
+                yield buf.raw[:n]
+        for a, name, size in self._entries():
+            if self.is_file:
+                yield name, size, chunks(a)
 
     def read_many(self, names):
         """まとめて読む。1枚ずつ読むと、毎回先頭から展開し直しになる。"""
@@ -745,14 +765,47 @@ def find_shift(left, right, samples, shift=0, reach=(2, 5, 12)):
             b.close()
 
 
+class _Gone(BaseException):
+    """結果を受け取る本棚が、もういない。処理の途中でも止めるため、Exception にはしない。"""
+
+
+def _reply(message):
+    try:
+        sys.stdout.buffer.write((json.dumps(message) + '\n').encode('ascii'))
+        sys.stdout.buffer.flush()
+    except OSError:
+        raise _Gone
+
+
 def worker_main():
+    try:
+        _work()
+    except _Gone:
+        os._exit(0)     # 本棚が強制終了された。ふつうに終わると、送り残しをもう一度送ろうとしてエラーの窓が出る
+
+
+def _work():
     """1行1件の JSON を受け取り、結果を1行で返す。標準入力が閉じたら終わる。"""
     source = io.TextIOWrapper(sys.stdin.buffer, encoding='utf-8')
     for line in source:
         job = json.loads(line)
         info = {}
         try:
-            if job.get('do') == 'inside':
+            if job.get('do') == 'contents':
+                import extract
+                info = extract.contents(job['path'])
+            elif job.get('do') in ('extract', 'differs'):
+                import extract
+                size = [0, time.monotonic()]
+
+                def progress(n):
+                    size[0] += n
+                    if time.monotonic() - size[1] > 0.1:        # 細かく知らせると、そのぶん遅くなる
+                        _reply({'progress': size[0]})
+                        size[:] = 0, time.monotonic()
+                info = {'files': extract.unpack(job['path'], job['out'], progress)} if job['do'] == 'extract' else \
+                    {'why': extract.differs(job['path'], job['folder'], progress)}
+            elif job.get('do') == 'inside':
                 info = {'volumes': look_inside(job['path'])}
             elif job.get('do') == 'measure':
                 info = measure(job['path'], job['kind'])
@@ -775,5 +828,4 @@ def worker_main():
             reply = {'ok': False, 'error': 'ファイルを読めません (%s)' % (e.strerror or e)}
         except Exception as e:
             reply = {'ok': False, 'error': '読み込みエラー (%s)' % type(e).__name__}
-        sys.stdout.buffer.write((json.dumps({**info, **reply}) + '\n').encode('ascii'))
-        sys.stdout.buffer.flush()
+        _reply({**info, **reply})

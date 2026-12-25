@@ -1,4 +1,4 @@
-"""重複した巻を見比べる画面。調べて見せるだけで、ファイルの削除や移動はしない。"""
+"""重複した巻を見比べる画面。選んだ本をごみ箱へ移せる (trash)。"""
 import os
 import re
 import subprocess
@@ -31,7 +31,7 @@ def find_groups(shelves, ignored=()):
         for b in s.books:
             if s.single:        # 同人誌には巻がないので、題名が同じものを重複とみなす
                 volumes.setdefault(fold(s.label(b)), []).append(b)
-            elif b.order[0] == 0 and not _SPAN.search(b.title):
+            elif b.order[0] < 1 and not _SPAN.search(b.title):
                 issue = split_issue(b.title)        # 同じ棚に別の雑誌があっても、同じ月というだけで重複にしない
                 volumes.setdefault((b.order, issue and (fold(issue[0]), issue[2])), []).append(b)
         groups += [(s, v) for v in volumes.values() if len(v) > 1 and group_key(v) not in ignored]
@@ -166,9 +166,8 @@ class DuplicatesWindow(QDialog):
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         layout.addWidget(self.tabs, 1)
-        note = QLabel('この画面はファイルを削除しません。整理するときは「エクスプローラーで表示」から行ってください。'
-                      '削除した本は、数秒以内に自動で一覧から消えます(F5 でも再読み込みできます)。'
-                      '「別の場所にもあります」と出た本を両方とも消さないよう、片方は必ず残してください。'
+        note = QLabel('いらないほうを選んで「ごみ箱へ移す…」で整理できます(確認してから移し、ごみ箱から元に戻せます)。'
+                      'エクスプローラーで消した本も、数秒以内に自動で一覧から消えます(F5 でも再読み込みできます)。'
                       '画像が大きくても、引き伸ばしただけの場合があります。「並べて比べる」で確かめると確実です。',
                       objectName='note')
         note.setWordWrap(True)
@@ -179,10 +178,11 @@ class DuplicatesWindow(QDialog):
         self.compare_button.setToolTip('選んだ組の本を左右に並べ、同じページを同時にめくります')
         self.open_button = self._button('開く', self._open)
         self.show_button = self._button('エクスプローラーで表示', self._show_file)
+        self.trash_button = self._button('ごみ箱へ移す…', self._trash)
         self.hide_button = self._button('この本を表示しない', self._exclude)
         self.ignore_button = self._button('この組は重複ではない', self._ignore)
         self.restore_button = self._button('「重複ではない」を取り消す', self._restore)
-        for b in (self.compare_button, self.open_button, self.show_button, self.hide_button, self.ignore_button, self.restore_button):
+        for b in (self.compare_button, self.open_button, self.show_button, self.trash_button, self.hide_button, self.ignore_button, self.restore_button):
             bottom.addWidget(b)
         bottom.addStretch()
         self.progress = QProgressBar(textVisible=False)
@@ -430,6 +430,9 @@ class DuplicatesWindow(QDialog):
         self.compare_button.setEnabled(bool(self.tabs.currentWidget().selectedItems()))
         self.open_button.setEnabled(book is not None)
         self.show_button.setEnabled(book is not None)
+        self.trash_button.setEnabled(book is not None and book.kind != 'part')
+        self.trash_button.setToolTip('1つの書庫に何巻も入っている本なので、この巻だけは消せません'
+                                     if book is not None and book.kind == 'part' else '')
         self.hide_button.setVisible(same)
         self.hide_button.setEnabled(book is not None)
         self.ignore_button.setVisible(same)
@@ -459,6 +462,26 @@ class DuplicatesWindow(QDialog):
     def _show_file(self):
         if self._selected():
             subprocess.Popen('explorer /select,"%s"' % real_file(self._selected().path))
+
+    def _trash(self):
+        import trash
+        book = self._selected()
+        if not book:
+            return
+        if self.tabs.currentIndex() == 0:
+            books, warning = self.groups[self.rows[book.path][1]][1], ''
+            verdicts = judge([self.store.measure_of(b) for b in books])
+            if verdicts:
+                mine, rest = verdicts[books.index(book)], [v for b, v in zip(books, verdicts) if b is not book]
+                if all(any(n < 0 for _, n in v) for v in rest) and not any(n < 0 for _, n in mine):
+                    warning = '残る本のほうが、画像が小さいか、ページが少ないようです。'
+        else:
+            row = next(r for r in self.pair_rows if r[1] is book)
+            books, warning = row[1:], ''
+            a, b = self.store.measure_of(book), self.store.measure_of(row[2])
+            if not a or not b or a['error'] or b['error'] or b['pages'] < a['pages']:
+                warning = 'フォルダに、書庫の画像がすべてそろっているか確かめられていません。'
+        trash.ask_and_move(self, self.main, book, [b for b in books if b is not book], warning)
 
     def _exclude(self):
         if self._selected():

@@ -6,12 +6,17 @@ import traceback
 
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
+import naming
 from library import NEW_DAYS, new_page
 
 NOVEL_SIZES = [('小さめ', 100), ('標準', 115), ('大きめ', 130), ('特大', 150)]        # 小説の文字の大きさ (0.1pt)
+
+
+TIPS = (('title', '題名'), ('author', '作者・サークル'), ('publisher', '出版社'), ('released', '発売日'), ('tags', 'タグ'), ('marks', 'お気に入り・評価'),
+        ('new', '新着'), ('read', '既読にした日'), ('added', '追加した日'), ('memo', 'メモ'))
 
 
 class Settings:
@@ -27,8 +32,19 @@ class Settings:
         'novel_pages': True, 'novel_size': 115,                 # 小説を縦書きのページにして NeeView で開く / 文字の大きさ
         'search_all': False,                                    # すべての本棚から検索する
         'search_memo': False,                                   # 巻ごとのメモも検索する
-        'sort': 'name',                                         # 棚の並び: 名前順 (name) / 追加日順 (added)
+        'sort': 'name',                                         # 棚の並び: 名前順 (name) / 追加日順 (added) / 発売日順 (released, first)
         'new_days': NEW_DAYS, 'auto_read': True,                # 新着の印を付けておく日数 (0 で付けない) / 開いた本を既読にする
+        'titles': {},                                           # 通常の本棚で変えた棚の名前 {棚の work_key: 名前}
+        'yomi': {},                                             # 推測した読みの控え {棚の名前: 読み}
+        'readings': {},                                         # 棚の読み {棚の work_key: ひらがな}。並べ替えに使う
+        'name_format': naming.DEFAULT, 'name_digits': 2,        # 名前をそろえるときの書式 / 巻数の桁
+        'split_archives': False,                                # 何巻も入っている書庫を、棚では巻ごとに分けて並べる
+        'show_undated': False, 'show_missing': False,           # 下の欄に、発売日のない本・足りない巻のある作品の数を出す
+        'show_deep': True,                                      # 深いフォルダに本がある棚に印を付ける
+        'lift_names': 'title',                                  # 取り出した本の名前: 書式 (title) / ほかの巻に合わせる (beside) / そのまま (keep)
+        'extract_mode': 'many', 'extract_trash': False,         # 落とした書庫の扱い (none / many / all) / 解凍後に元をごみ箱へ
+        'tips': [k for k, _ in TIPS if k != 'added'],           # 本にカーソルを重ねたときに出す項目
+        'add_mode': 'move',                                     # 落とした本を移動する (move) かコピーする (copy)
         'text_sizes': {},                                       # 見出しと棚板の文字の大きさ (%) {本棚の番号: 値}
         'window': None, 'maximized': False}
 
@@ -121,6 +137,8 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._pages_tab(), '本棚')
         self.tabs.addTab(self._view_tab(settings), '表示と操作')
         self.tabs.addTab(self._viewer_tab(settings), 'ビューワー')
+        self.tabs.addTab(self._names_tab(settings), '名前の書式')
+        self.saved_form = settings['name_format'], settings['name_digits']
         layout.addWidget(self.tabs)
         buttons = QDialogButtonBox()
         buttons.addButton('保存', QDialogButtonBox.AcceptRole)
@@ -131,12 +149,17 @@ class SettingsDialog(QDialog):
         self._fill_pages(next((i for i, p in enumerate(self.pages) if p['id'] == page_id), 0))
 
     def values(self):
-        return {'pages': self.pages, 'hide_extracted': self.hide_extracted.isChecked(),
+        form = self.saved_form if self.form.problem() else self.form.value()       # 使えない書式は保存しない
+        return {'name_format': form[0], 'name_digits': form[1],
+                'pages': self.pages, 'hide_extracted': self.hide_extracted.isChecked(),
+                'split_archives': self.split_archives.isChecked(),
                 'double_click': self.open_with.currentData(), 'scroll_speed': self.speed.value() / 10,
                 'viewer': self.viewer.text().strip().strip('"'), 'viewer_args': self.args.text(),
                 'reuse_neeview': self.reuse.isChecked(), 'novel_pages': self.novel.isChecked(),
                 'novel_size': self.novel_size.currentData(),
-                'new_days': self.new_days.value(), 'auto_read': self.auto_read.isChecked()}
+                'new_days': self.new_days.value(), 'auto_read': self.auto_read.isChecked(), 'show_deep': self.show_deep.isChecked(),
+                'show_undated': self.show_undated.isChecked(), 'show_missing': self.show_missing.isChecked(),
+                'tips': [k for k, box in self.tips.items() if box.isChecked()]}
 
     # ---- 本棚 ----
     def _pages_tab(self):
@@ -271,6 +294,10 @@ class SettingsDialog(QDialog):
         self.hide_extracted = QCheckBox('同じ名前の展開済みフォルダがある zip / rar などは表示しない')
         self.hide_extracted.setChecked(settings['hide_extracted'])
         form.addRow('', self.hide_extracted)
+        self.split_archives = QCheckBox('何巻も入っている zip / rar などを、棚では巻ごとに分けて並べる')
+        self.split_archives.setToolTip('NeeView で次の巻へ続けて読むには、分けて並べても解凍が必要です')
+        self.split_archives.setChecked(settings['split_archives'])
+        form.addRow('', self.split_archives)
         self.new_days = QSpinBox(minimum=0, maximum=365, suffix=' 日', specialValueText='付けない')
         self.new_days.setValue(max(0, min(settings['new_days'], 365)))
         self.new_days.setToolTip('再読み込みで新しく見つかった本に「新着」の印を付けておく日数。開くか既読にすると消えます')
@@ -278,6 +305,40 @@ class SettingsDialog(QDialog):
         self.auto_read = QCheckBox('ビューワーで開いた本を既読にする')
         self.auto_read.setChecked(settings['auto_read'])
         form.addRow('', self.auto_read)
+        self.show_deep = QCheckBox('ほかの巻より深いフォルダに本がある棚に印を付ける')
+        self.show_deep.setToolTip('NeeView の「次のブック」で飛ばされる本です。棚の見出しの右クリックで取り出せます')
+        self.show_deep.setChecked(settings['show_deep'])
+        form.addRow('', self.show_deep)
+        self.show_undated = QCheckBox('発売日を取得していない本の数を、画面の下に出す')
+        self.show_undated.setToolTip('押すと一覧が開き、そこから調べられます。同人誌モードの本棚には出ません')
+        self.show_undated.setChecked(settings['show_undated'])
+        form.addRow('', self.show_undated)
+        self.show_missing = QCheckBox('足りない巻のある作品の数を、画面の下に出す')
+        self.show_missing.setToolTip('発売日を調べたときに選んだ版と、棚にある巻を見比べます。同人誌モードの本棚には出ません')
+        self.show_missing.setChecked(settings['show_missing'])
+        form.addRow('', self.show_missing)
+        grid, self.tips = QGridLayout(), {}
+        for i, (key, name) in enumerate(TIPS):
+            self.tips[key] = box = QCheckBox(name)
+            box.setChecked(key in settings['tips'])
+            grid.addWidget(box, i // 3, i % 3)
+        form.addRow('カーソルを重ねたときに\n出す項目', grid)
+        return tab
+
+    # ---- 名前の書式 ----
+    def _names_tab(self, settings):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel('棚の見出しの右クリックの「フォルダ・ファイルの名前をそろえる…」と\n'
+                                '「深いフォルダの本を取り出す…」で使う、名前の付け方です。ここを変えただけでは、名前は変わりません。'))
+        self.form = naming.FormatRow(settings['name_format'], settings['name_digits'])
+        layout.addWidget(self.form)
+        about = QLabel('使える項目:\n' + '\n'.join('  {%s}%s' % (name, '  … ' + text if text else '') for name, text in naming.FIELDS) +
+                       '\n\n・作者や出版社が分からない棚では、囲む括弧ごと省きます\n'
+                       '・巻数の桁は、100巻以上ある作品だけ3桁にそろえます (「1」を選んだときを除く)\n'
+                       '・部ごとに1巻へ戻る作品は、作品名に「第6部 ○○」も入ります')
+        layout.addWidget(about)
+        layout.addStretch(1)
         return tab
 
     # ---- ビューワー ----

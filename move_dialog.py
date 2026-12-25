@@ -10,14 +10,18 @@ from settings_dialog import ask_text
 class MoveDialog(QDialog):
     """exec() が真なら、names に移す先の棚 [(頭文字, 名前), ...] が入る。created は新しく作る棚か。"""
 
-    def __init__(self, parent, title, shelves, here, new_parent=True):
-        """shelves: 本棚の棚すべて (子棚だけの一覧) / here: 今ある棚の names / new_parent: 親棚も作れるか"""
+    def __init__(self, parent, title, shelves, here, new_parent=True, nest=0):
+        """shelves: 本棚の棚すべて (子棚だけの一覧) / here: 今ある棚の names / new_parent: 親棚も作れるか
+
+        nest: 棚そのものをほかの棚の中へ入れるときの、棚の最大の深さ。here は動かす棚の names
+        """
         super().__init__(parent)
-        self.setWindowTitle('別の棚へ移す')
+        self.setWindowTitle('ほかの棚の中へ入れる' if nest else '別の棚へ移す')
         self.resize(520, 600)
-        self.names, self.created, self.here = None, False, here
+        self.names, self.created, self.here, self.nest = None, False, here, nest
         layout = QVBoxLayout(self)
-        note = QLabel('「%s」を移す先を選んでください。\n表示する棚だけを変えます。ファイルは動きません。' % title)
+        note = QLabel(('「%s」の棚を、どの棚の中へ入れるか選んでください。\n' if nest else '「%s」を移す先を選んでください。\n') % title +
+                      '表示する棚だけを変えます。ファイルは動きません。')
         note.setTextFormat(Qt.PlainText)
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -50,8 +54,11 @@ class MoveDialog(QDialog):
             button = QPushButton('親棚を作る…', autoDefault=False)
             button.clicked.connect(lambda: self._create([], '親棚'))
             row.addWidget(button)
+        if nest:
+            for i in range(row.count()):
+                row.itemAt(i).widget().hide()
         row.addStretch()
-        self.ok = QPushButton('ここへ移す', default=True)
+        self.ok = QPushButton('この中へ入れる' if nest else 'ここへ移す', default=True)
         self.ok.clicked.connect(self._choose)
         row.addWidget(self.ok)
         cancel = QPushButton('キャンセル', autoDefault=False)
@@ -73,7 +80,11 @@ class MoveDialog(QDialog):
 
     def _update(self):
         names = self._selected()
-        self.ok.setEnabled(names is not None and names != list(map(tuple, self.here)))
+        here = list(map(tuple, self.here))
+        if self.nest:       # 自分と自分の中、今の親、いちばん深い棚には入れられない
+            self.ok.setEnabled(bool(names) and names[:len(here)] != here and names != here[:-1] and len(names) < self.nest)
+            return
+        self.ok.setEnabled(names is not None and names != here)
         self.new_child.setEnabled(bool(names))
         self.new_sub.setEnabled(bool(names) and len(names) > 1)
 

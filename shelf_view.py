@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QAbstractScrollArea, QToolTip
 
 import time
 
-from library import FAILED, NEW_DAYS, READY, issue_lines, split_issue, volume_name
+from library import FAILED, NEW_DAYS, READY, issue_lines, show_date, split_issue, volume_name
 
 HEADER, BOARD, GAP, MARGIN = 40, 24, 14, 26     # 見出しと棚板の高さは、文字の大きさに合わせて変わる (ShelfView.header)
 LONG_PRESS = 380    # 本が浮かび上がるまでの長押し (ミリ秒)
@@ -110,7 +110,7 @@ class ShelfView(QAbstractScrollArea):
     shelf_menu = Signal(object, object)     # Series, 画面上の位置
     collapse_toggled = Signal(object)       # Series
     visible_changed = Signal(list)          # 見えている本の path
-    book_dropped = Signal(object, object, object, object)   # Book, 落とした棚, 次の本, 前の本
+    books_dropped = Signal(list, object, object, object)    # [Book, ...], 落とした棚, 次の本, 前の本
     thumb_missing = Signal(object)          # 画像が消えていた本
 
     def __init__(self, store, parent=None):
@@ -122,6 +122,7 @@ class ShelfView(QAbstractScrollArea):
         self.lines = 1              # 1作品の最大段数 (ALL_LINES で制限なし)
         self.shelf_lines = {}       # 棚の key -> その棚だけの段数
         self.collapsed = set()      # 最小化した棚の key
+        self.deep = {}              # ほかの巻より深いフォルダにある本の数 {棚の key: 冊数}
         self.page_names = {}        # 見出しに出す本棚の名前 {本棚の番号: 名前}。いくつもの本棚の棚を並べるときだけ
         self.spines = False         # 背表紙で並べる
         self.text_scale = 1.0       # 見出しと棚板の文字の大きさ (本棚ごと)
@@ -129,6 +130,7 @@ class ShelfView(QAbstractScrollArea):
         self.anchor = None          # Shift で範囲を選ぶときの起点 (棚番号, 本番号)
         self.double_click = True
         self.new_days = NEW_DAYS    # 新着の印を付けておく日数
+        self.tips = set()           # カーソルを重ねたときに出す項目 (settings_dialog.TIPS)
         self.speed = 1.5            # スクロールの速さ
         self.layout_rows = []       # 棚ごとの (上端, 高さ, 段数, 1段の冊数)
         self.tops = []
@@ -138,7 +140,8 @@ class ShelfView(QAbstractScrollArea):
         self.current = None
         self.press = None
         self.movable = False        # 長押しで本を動かせるか
-        self.drag = None            # 動かしている本 {book, home, grab, pos, start, moved, target}
+        self.drag = None            # 動かしている本 {books, book (押した本), home, grab, pos, start, moved, target}
+        self.file_row = None    # エクスプローラーから本を引っぱってきているとき、その下の棚
         self.lift = 0.0             # 浮かび上がりの度合い 0～1
         self.lift_anim = QVariantAnimation(self, duration=130, startValue=0.0, endValue=1.0)
         self.lift_anim.valueChanged.connect(self._lifted)
@@ -293,10 +296,17 @@ class ShelfView(QAbstractScrollArea):
         width = self.viewport().width()
         limit = self._max_offset(row)
         texts = ('%d棚' % s.heading, '%d冊' % s.total) if s.heading else (
-            '%d棚' % s.subs if s.subs else '', '%d冊' % (s.total if s.subs else len(s.books)), s.publisher, s.author)
+            '%d棚' % s.subs if s.subs else '', '%d冊' % (s.total if s.subs else len(s.books)), s.author, s.publisher,
+            show_date(s.released))
+        deep = self._deep_mark(s)
+        texts += (deep,)
         page = '' if s.parent else self.page_names.get(s.page_id)
-        note, note_w = fit_text('   '.join(filter(None, ('【%s】' % page if page else '',) + texts)),
-                                13, False, max(260, min(460, int(width * 0.4))))
+        texts, space = [t for t in ('【%s】' % page if page else '',) + texts if t], max(260, min(460, int(width * 0.4))) + (150 * deep.count('⚠') if deep else 0)
+        note, note_w = fit_text('   '.join(texts), 13, False, 9999)
+        if note_w > space and s.author and not s.heading:       # 長い作者名だけを縮めて、後ろの出版社と発売日を残す
+            i, author_w = texts.index(s.author), fit_text(s.author, 13, False, 9999)[1]
+            texts[i] = fit_text(s.author, 13, False, max(60, space - (note_w - author_w)))[0]
+        note, note_w = fit_text('   '.join(texts), 13, False, space)
         left = TITLE_X + self._indent(row)
         room = width - MARGIN - left - note_w - 12 - (200 if limit else 0)
         name, name_w = fit_text(s.name, self._title_px(row), True, max(60, room))
@@ -305,6 +315,11 @@ class ShelfView(QAbstractScrollArea):
             x = left + name_w + 12 + note_w + 28
             track = QRectF(x, self._top(row) + self.header / 2 - 6, max(80, width - MARGIN - x), 8)
         return name, note, name_w, note_w, track
+
+    def _deep_mark(self, shelf):
+        count = 0 if shelf.heading else self.deep.get(shelf.key, 0)
+        packed = sum(b.volumes > 0 for b in shelf.books)
+        return '   '.join(['⚠ 解凍が必要な書庫 %d冊' % packed] * (packed > 0) + ['⚠ 深いフォルダに%d冊' % count] * (count > 0))
 
     def _thumb(self, row, track):
         """横スクロールバーのつまみ。"""
@@ -415,11 +430,9 @@ class ShelfView(QAbstractScrollArea):
         if path in self.books:
             self.repaint_timer.start()
 
-    def jump_to_group(self, group):
-        for i, s in enumerate(self.shelves):
-            if s.group == group:
-                self.verticalScrollBar().setValue(self.tops[i])
-                return
+    def jump_to_row(self, row):
+        if 0 <= row < len(self.tops):
+            self.verticalScrollBar().setValue(self.tops[row])
 
     def reveal_shelf(self, key):
         """その棚が見えるところまで動かす。閉じていれば開く。"""
@@ -429,6 +442,14 @@ class ShelfView(QAbstractScrollArea):
         self.relayout(lambda: self.collapsed.difference_update({key, self.shelves[row].parent_key, self.shelves[row].above_key}))
         bar, (top, height) = self.verticalScrollBar(), self.layout_rows[row][:2]
         bar.setValue(max(min(bar.value(), top), top + height - self.viewport().height()))
+
+    def show_file_row(self, y):
+        """エクスプローラーから引っぱってきたファイルの下にある棚を囲む。y: 画面の中の高さ。None なら消す。"""
+        row = self._row_at(y) if y is not None else None
+        if row != self.file_row:
+            self.file_row = row
+            self.viewport().update()
+        return self.shelves[row] if row is not None else None
 
     def select_book(self, path):
         """その本を選んだ状態にして、見えるところまで動かす。"""
@@ -519,7 +540,7 @@ class ShelfView(QAbstractScrollArea):
                 for i in range(line * per_line + lo, min(len(books), line * per_line + hi + 1)):
                     book = books[i]
                     visible.append(book.path)
-                    p.setOpacity(0.25 if self.drag and book is self.drag['book'] else 1)
+                    p.setOpacity(0.25 if self.drag and book.path in self.drag['paths'] else 1)
                     if self.spines:
                         real = bool(book.spine) and book.path not in self.store.plain_spines
                         self._paint_spine(p, row, i, book, self._pixmap(book, True, wanted) if real else None)
@@ -532,6 +553,11 @@ class ShelfView(QAbstractScrollArea):
             self._paint_preview(p, wanted)
         if self.drag:
             self._paint_drag(p, wanted)
+        if self.file_row is not None and self.file_row < len(self.shelves):
+            p.setPen(QPen(ACCENT, 2))
+            p.setBrush(QColor(255, 180, 84, 45))
+            row_h = max(self.header, self.layout_rows[self.file_row][1] - GAP)
+            p.drawRoundedRect(QRectF(4, self._top(self.file_row) + 2, self.viewport().width() - 8, row_h - 4), 5, 5)
         p.end()
         self.loader.request(wanted)
         if visible != self.last_visible:
@@ -562,6 +588,13 @@ class ShelfView(QAbstractScrollArea):
         p.setPen(MUTED)
         p.drawText(QRectF(TITLE_X + indent + name_w + 12, y + 1, note_w + 4, self.header - 4),
                    Qt.AlignVCenter | Qt.AlignLeft, note)
+        mark = self._deep_mark(s)
+        if mark and note.endswith(mark):
+            mark_w = fit_text(mark, 13, False, 9999)[1]
+            p.fillRect(QRectF(TITLE_X + indent + name_w + 12 + note_w - mark_w, y + 1, mark_w + 4, self.header - 4), QColor('#2a211a'))
+            p.setPen(ACCENT)
+            p.drawText(QRectF(TITLE_X + indent + name_w + 12 + note_w - mark_w, y + 1, mark_w + 4, self.header - 4),
+                       Qt.AlignVCenter | Qt.AlignLeft, mark)
         if track:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor('#1a1410'))
@@ -608,7 +641,8 @@ class ShelfView(QAbstractScrollArea):
         self._paint_marks(p, row, i, book, cell, rect, 12)
 
     def _book_title(self, row, book):
-        return self.shelves[row].label(book) if self.shelves[row].titled else book.title
+        s = self.shelves[row]
+        return s.label(book) if s.titled and not s.numbered else book.title
 
     def _paint_marks(self, p, row, i, book, cell, rect, size):
         """選択の枠、お気に入りと評価の印、棚板の巻数。"""
@@ -621,7 +655,9 @@ class ShelfView(QAbstractScrollArea):
             p.drawRect(rect.adjusted(-1, -1, 1, 1))
         self._paint_badges(p, book, rect, picked)
         size = self._px(size)
-        if self.shelves[row].titled:
+        shelf = self.shelves[row]
+        name = shelf.label(book) if shelf.numbered else book.label
+        if shelf.titled and not shelf.numbered:
             if not self.spines:     # 背表紙では背に題名があるので、棚板には書かない
                 self._paint_title(p, QRectF(cell.x() - 4, cell.bottom(), cell.width() + 8, self.board),
                                   self.shelves[row].label(book))
@@ -635,14 +671,14 @@ class ShelfView(QAbstractScrollArea):
                     p.drawText(QRectF(cell.x() - 4, cell.bottom() + self.board * n / 2, cell.width() + 8, self.board / 2),
                                Qt.AlignCenter, text)
                 return
-            label, width = fit_text(book.label, size, False, 100000)
+            label, width = fit_text(name, size, False, 100000)
         else:
             # 「第12巻」「2024年4・5月合併号」などは、省略せず字を小さくする。それでも入らなければ数字だけにする
-            label = volume_name(book.label)
+            label = volume_name(name)
             while size > 9 and fit_text(label, size, False, 100000)[1] > self.cell_w:
                 size -= 1
             if fit_text(label, size, False, 100000)[1] > self.cell_w and not split_issue(book.title):
-                label = book.label
+                label = name
             label, width = fit_text(label, size, False, self.cell_w)
         if width <= self.step:
             p.setFont(ui_font(size)[0])
@@ -676,9 +712,22 @@ class ShelfView(QAbstractScrollArea):
         p.setPen(QColor('#fffaf2') if new else READ_MARK)
         p.drawText(box, Qt.AlignCenter, text)
 
+    def _paint_volumes(self, p, book, rect):
+        """何巻も入っている書庫の帯。"""
+        size = max(9, min(14, round(self.cover_w / 11)))
+        box = QRectF(rect.x(), rect.center().y() - size * 1.7, rect.width(), size * 3.4)
+        p.fillRect(box, QColor(20, 14, 10, 215))
+        p.setFont(ui_font(size, True)[0])
+        p.setPen(QColor('#fff3e0'))
+        p.drawText(QRectF(box.x(), box.y() + size * 0.1, box.width(), size * 1.6), Qt.AlignCenter, '%d巻入りの書庫' % book.volumes)
+        p.setPen(ACCENT)
+        p.drawText(QRectF(box.x(), box.center().y(), box.width(), size * 1.6), Qt.AlignCenter, '解凍が必要')
+
     def _paint_badges(self, p, book, rect, picked):
         """お気に入りのハートと評価の星、新着・既読の印。背表紙では小さな印だけ。"""
         self._paint_reading(p, book, rect)
+        if book.volumes and not self.spines:
+            self._paint_volumes(p, book, rect)
         rating = self.store.ratings.get(book.path)
         favorite = book.path in self.store.favorites
         if picked:      # 選んだ印
@@ -742,7 +791,8 @@ class ShelfView(QAbstractScrollArea):
             color = QColor(book.color) if book.color else base_color(book)
             p.fillRect(rect, color)
             s = self.shelves[row]
-            self._paint_vertical(p, rect, *((s.label(book), '') if s.titled else (s.name, book.label)), color)
+            self._paint_vertical(p, rect, *((s.label(book), '') if s.titled and not s.numbered else
+                                             (s.name, s.label(book))), color)
         shade = QLinearGradient(rect.left(), 0, rect.right(), 0)    # 背の丸み
         for at, value in ((0, QColor(0, 0, 0, 95)), (0.2, QColor(255, 255, 255, 35)), (0.6, QColor(0, 0, 0, 0)),
                           (1, QColor(0, 0, 0, 85))):
@@ -819,6 +869,11 @@ class ShelfView(QAbstractScrollArea):
         p.scale(1 + 0.1 * self.lift, 1 + 0.1 * self.lift)
         cell = QRectF(-drag['grab'], self._book_rect(row, i).size())
         rect = self._cover_rect(cell, pixmap) if pixmap is not None else cell
+        count = len(drag['books'])
+        for n in range(min(count, 3) - 1, 0, -1):       # 後ろに重なっている本
+            p.setPen(QPen(ACCENT, 1))
+            p.setBrush(QColor('#5a432f'))
+            p.drawRect(rect.translated(7 * n, -7 * n))
         for n in range(6):          # ぼかした影
             spread = n * 2.5 * self.lift
             p.fillRect(rect.translated(5 * self.lift, 9 * self.lift).adjusted(-spread, -spread, spread, spread),
@@ -834,6 +889,16 @@ class ShelfView(QAbstractScrollArea):
         p.setPen(QPen(ACCENT, 2))
         p.setBrush(Qt.NoBrush)
         p.drawRect(rect)
+        if count > 1:
+            p.setFont(ui_font(15)[0])
+            text = '%d冊' % count
+            box = QRectF(0, 0, p.fontMetrics().horizontalAdvance(text) + 18, 26)
+            box.moveCenter(rect.center())
+            p.setPen(Qt.NoPen)
+            p.setBrush(ACCENT)
+            p.drawRoundedRect(box, 13, 13)
+            p.setPen(QColor('#2a1c10'))
+            p.drawText(box, Qt.AlignCenter, text)
         p.restore()
 
     def _paint_placeholder(self, p, rect, book, title):
@@ -870,7 +935,15 @@ class ShelfView(QAbstractScrollArea):
             return
         pos, hit = self.press[2], self.press[4]
         self.press = None
-        self.drag = {'book': self.shelves[hit[0]].books[hit[1]], 'home': hit, 'start': pos, 'pos': pos, 'moved': False,
+        book = self.shelves[hit[0]].books[hit[1]]
+        books = [book]
+        if book.path in self.selected:      # 選んだ本をまとめて動かす。棚に並んでいる順のまま入れる
+            books = list({b.path: b for s in self.shelves for b in s.books if b.path in self.selected}.values())
+        paths = {b.path for b in books}
+        self.drag = {'books': books, 'book': book, 'paths': paths, 'home': hit,
+                     # inside: 全部が押した棚の本か
+                     'inside': paths <= {b.path for b in self.shelves[hit[0]].books},
+                     'start': pos, 'pos': pos, 'moved': False,
                      'grab': pos - self._book_rect(*hit).topLeft(), 'target': None}
         self.hover = self.hover_row = None
         QToolTip.hideText()
@@ -895,7 +968,7 @@ class ShelfView(QAbstractScrollArea):
         row = self._row_at(pos.y()) if self.viewport().rect().contains(pos.toPoint()) else None
         if row is None:
             return None
-        if not self.shelves[row].titled and row == self.drag['home'][0]:
+        if not self.shelves[row].titled and row == self.drag['home'][0] and self.drag['inside']:
             return None             # 巻数順の棚の中では並び替えない
         y = pos.y() - self._top(row) - self.header
         if y < 0 or not self._is_open(row) or not self.shelves[row].titled:
@@ -945,9 +1018,9 @@ class ShelfView(QAbstractScrollArea):
         shelf, before, after = self.shelves[row], None, None
         if place is not None:
             i = place[0] * self.layout_rows[row][3] + place[1]
-            before = shelf.books[i] if i < len(shelf.books) else None
-            after = shelf.books[i - 1] if i else None
-        self.book_dropped.emit(drag['book'], shelf, before, after)
+            before = next((b for b in shelf.books[i:] if b.path not in drag['paths']), None)
+            after = next((b for b in reversed(shelf.books[:i]) if b.path not in drag['paths']), None)
+        self.books_dropped.emit(drag['books'], shelf, before, after)
 
     def focusOutEvent(self, event):
         self.cancel_drag()
@@ -1122,30 +1195,45 @@ class ShelfView(QAbstractScrollArea):
             if row is not None:
                 self.shelf_menu.emit(self.shelves[row], where)
 
+    def _tip(self, s, book):
+        """カーソルを重ねたときに出す文字。設定で選んだ項目だけを出す。"""
+        def day(name, when):
+            return '%s %s' % (name, time.strftime('%Y/%m/%d', time.localtime(when)))
+        info = s.info(book) if s.single else {'title': book.title, 'circle': '', 'author': ''}
+        rating, read = self.store.ratings.get(book.path), self.store.reads.get(book.path)
+        memo = self.store.memos.get(book.path, '')
+        tags = self.store.tags.get(book.path)
+        marks = [('marks', '♥ お気に入り' if book.path in self.store.favorites else ''),
+                 ('marks', '★' * rating + '☆' * (5 - rating) if rating else ''),
+                 ('new', '新着' if self.store.is_new(book, self.new_days) else ''),
+                 ('read', day('既読', read) if isinstance(read, int) else ''),
+                 ('added', day('追加', book.added) if book.added else '')]
+        lines = [('title', info['title']),
+                 ('publisher', '' if s.single else book.publisher or s.publisher),
+                 ('released', '発売: ' + show_date(self.store.dates[book.path]) if book.path in self.store.dates else ''),
+                 ('author', info['circle'] and 'サークル: ' + info['circle']),
+                 ('author', (info['author'] and '作者: ' + info['author']) if s.single else book.author or s.author),
+                 ('tags', 'タグ: ' + '、'.join(tags) if tags else ''),
+                 ('title', book.title if book.title != info['title'] else '')]
+        texts = [text for kind, text in lines if kind in self.tips]
+        texts.append('   '.join(text for kind, text in marks if text and kind in self.tips))
+        if 'memo' in self.tips and memo:
+            texts.append('メモ: ' + (memo if len(memo) <= 200 else memo[:200] + '…'))
+        texts.append(book.error if book.state == FAILED else '')
+        if book.volumes:
+            texts.append('⚠ 1つの書庫に%d巻入っています。NeeView では全巻で1冊になります。\n'
+                         '   巻ごとに読むには、右クリックの「この書庫を解凍…」で分けてください' % book.volumes)
+        return '\n'.join(filter(None, texts))
+
     def viewportEvent(self, event):
         if event.type() == QEvent.ToolTip:
             hit = None if self.drag else self._hit(QPointF(event.pos()))
             if hit:
-                book = self.shelves[hit[0]].books[hit[1]]
-                s, error = self.shelves[hit[0]], book.error if book.state == FAILED else ''
-                tags = 'タグ: ' + '、'.join(self.store.tags[book.path]) if book.path in self.store.tags else ''
-                lines = [book.title, book.publisher, book.author, tags]
-                if s.single:
-                    info = s.info(book)
-                    lines = [info['title'], info['circle'] and 'サークル: ' + info['circle'],
-                             info['author'] and '作者: ' + info['author'], tags,
-                             book.title if book.title != info['title'] else '']
-                rating = self.store.ratings.get(book.path)
-                marks = ('♥ お気に入り' if book.path in self.store.favorites else '',
-                         '★' * rating + '☆' * (5 - rating) if rating else '')
-                memo = self.store.memos.get(book.path, '')
-                read = self.store.reads.get(book.path)
-                marks += ('新着' if self.store.is_new(book, self.new_days) else '',
-                          time.strftime('既読 %Y/%m/%d', time.localtime(read)) if isinstance(read, int) else '',
-                          time.strftime('追加 %Y/%m/%d', time.localtime(book.added)) if book.added else '')
-                lines += ['   '.join(filter(None, marks)),
-                          'メモ: ' + (memo if len(memo) <= 200 else memo[:200] + '…') if memo else '', error]
-                QToolTip.showText(event.globalPos(), '\n'.join(filter(None, lines)), self.viewport())
+                text = self._tip(self.shelves[hit[0]], self.shelves[hit[0]].books[hit[1]])
+                if text:
+                    QToolTip.showText(event.globalPos(), text, self.viewport())
+                else:
+                    QToolTip.hideText()
             else:
                 QToolTip.hideText()
             return True
