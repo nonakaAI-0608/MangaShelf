@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, Signal
 import biblio
 import wikipedia
 from biblio import plain
+from library import COLOR
 
 BATCH = 8                       # 1回にまとめる作品の数
 RECENT, AGAIN = 3, 20 * 3600    # まとめて調べるのは、この年数のうちに新刊のあった作品 / 調べたばかりの作品は、この秒数だけ除く
@@ -101,6 +102,8 @@ def recognize(title, labels, names, dates):
     """今の発売日とほぼ同じ版を Wikipedia で探し、版の記録 (Store.editions) を返す。1つに決まらなければ None"""
     records, _ = wikipedia.search(title)
     e = biblio.recognized(biblio.editions(records, title, labels, names), dict(zip(labels, dates)))
+    if e and COLOR.search(title) and not COLOR.search(' '.join((e['title'], e['sub'], e['label']))):    # カラー版に、元の版の記録を付けない
+        return None
     return e and {**{k: e[k] for k in biblio.EDITION}, 'volumes': e['volumes'], 'words': [title, ''], 'digital': False,
                   'source': 'wikipedia', 'when': int(time.time())}
 

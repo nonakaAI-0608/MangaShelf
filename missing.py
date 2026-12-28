@@ -6,7 +6,7 @@ import datetime
 import re
 from collections import namedtuple
 
-from library import show_date, volume_labels
+from library import COLOR, show_date, volume_labels
 
 PARTS = {'前': '上', '後': '下'}       # 「前・後」と「上・下」は同じものとして見る
 
@@ -53,9 +53,24 @@ def gaps(have):
     return [str(n) for n in range(min(numbers), max(numbers)) if n not in numbers] if numbers else []
 
 
+POSTPONED = 14      # 予定の日付が、版の記録とこの日数より離れていれば、延期などで変わったとみなす
+
+
 def volumes_of(edition):
-    """版の全巻と、後から見つけた、これから出る巻 {巻名: 発売日}"""
-    return {**edition['volumes'], **edition.get('plans', {})}
+    """版の全巻と、後から見つけた、これから出る巻 {巻名: 発売日}
+
+    出版社の登録 (plans) は、店頭に並ぶ日より数日遅い、奥付などの日付のことがある。版の記録に近い日付があれば、そちらを使う。
+    """
+    result = dict(edition['volumes'])
+    for label, date in edition.get('plans', {}).items():
+        own = result.get(label) or ''
+        if len(own) == len(date) == 10:
+            changed = abs((datetime.date.fromisoformat(own) - datetime.date.fromisoformat(date)).days) > POSTPONED
+        else:
+            changed = not own.startswith(date)      # 予定のほうが詳しいか、月が違う
+        if changed:
+            result[label] = date
+    return result
 
 
 def elsewhere(shelf, shelves, volumes, dates):
@@ -69,6 +84,8 @@ def elsewhere(shelf, shelves, volumes, dates):
         return any(n == 1 for n, _ in owned(volume_labels(s.books)))
     for s in shelves:
         if s.key == shelf.key or (s.parent_key or s.key) != top:
+            continue
+        if bool(COLOR.search(s.name)) != bool(COLOR.search(shelf.name)):        # カラー版には、元の版と同じ発売日を付けてあることがある
             continue
         for book, label in zip(s.books, volume_labels(s.books)):
             date, own = volumes.get(label), dates.get(book.path)

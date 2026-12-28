@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QMessageBox, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 import naming
+import news
 from library import NEW_DAYS, new_page
 
 NOVEL_SIZES = [('小さめ', 100), ('標準', 115), ('大きめ', 130), ('特大', 150)]        # 小説の文字の大きさ (0.1pt)
@@ -18,13 +19,16 @@ NOVEL_SIZES = [('小さめ', 100), ('標準', 115), ('大きめ', 130), ('特大
 TIPS = (('title', '題名'), ('author', '作者・サークル'), ('publisher', '出版社'), ('released', '発売日'), ('tags', 'タグ'), ('marks', 'お気に入り・評価'),
         ('new', '新着'), ('read', '既読にした日'), ('added', '追加した日'), ('memo', 'メモ'))
 
+HEADS = (('subs', '中の棚の数'), ('count', '冊数'), ('author', '作者'), ('publisher', '出版社'), ('released', '発売日'), ('lack', '足りない巻'),
+         ('packed', '解凍が必要な書庫'))
+
 
 class Settings:
     DEFAULTS = {
         'pages': [], 'page': 1,                                 # 本棚と、開いている本棚
         'cover_width': 130, 'lines': 1, 'spines': False,        # 表紙の幅 / 1作品の段数 (0 はすべて) / 背表紙表示
         'shelf_lines': {}, 'collapsed': [], 'publishers': {}, 'authors': {},   # 棚ごとの段数 / 最小化 / 入力した出版社・作者
-        'not_duplicates': [], 'orders': {}, 'made': [],         # 重複ではない組 / 手動の並び / 作った棚 [本棚の番号, names]
+        'not_duplicates': [], 'orders': {}, 'made': [],         # 重複ではない組か本 (duplicates.group_key) / 手動の並び / 作った棚 [本棚の番号, names]
         'renames': {},                                          # 変えた棚の名前 {フォルダの名前による棚の key: [頭文字, 名前]}
         'children': {},                                         # 通常の本棚の子棚 (library.build_shelves を参照)
         'double_click': True, 'scroll_speed': 1.5, 'hide_extracted': True,
@@ -33,7 +37,7 @@ class Settings:
         'search_all': False,                                    # すべての本棚から検索する
         'search_memo': False,                                   # 巻ごとのメモも検索する
         'sort': 'name',                                         # 棚の並び: 名前順 (name) / 追加日順 (added) / 発売日順 (released, first)
-        'new_days': NEW_DAYS, 'auto_read': True,                # 新着の印を付けておく日数 (0 で付けない) / 開いた本を既読にする
+        'new_days': NEW_DAYS, 'auto_read': True, 'follow_neeview': True,                # 新着の印を付けておく日数 (0 で付けない) / 開いた本を既読にする
         'titles': {},                                           # 通常の本棚で変えた棚の名前 {棚の work_key: 名前}
         'yomi': {},                                             # 推測した読みの控え {棚の名前: 読み}
         'readings': {},                                         # 棚の読み {棚の work_key: ひらがな}。並べ替えに使う
@@ -42,10 +46,14 @@ class Settings:
         'show_undated': False, 'show_missing': False,           # 下の欄に、発売日のない本・足りない巻のある作品の数を出す
         'show_deep': True,                                      # 深いフォルダに本がある棚に印を付ける
         'lift_names': 'title',                                  # 取り出した本の名前: 書式 (title) / ほかの巻に合わせる (beside) / そのまま (keep)
+        'zip_added': True,                                      # 解凍して追加した巻を、1冊ずつ zip にまとめる
+        'show_news': True, 'news_days': news.DAYS, 'news_seen': [],      # 発売日が来た巻を上に出す / その日数 / 閉じたお知らせ (news.key_of)
         'extract_mode': 'many', 'extract_trash': False,         # 落とした書庫の扱い (none / many / all) / 解凍後に元をごみ箱へ
         'tips': [k for k, _ in TIPS if k != 'added'],           # 本にカーソルを重ねたときに出す項目
+        'heads': [k for k, _ in HEADS],                         # 棚の見出しの、作品名の横に出す項目
         'add_mode': 'move',                                     # 落とした本を移動する (move) かコピーする (copy)
         'text_sizes': {},                                       # 見出しと棚板の文字の大きさ (%) {本棚の番号: 値}
+        'biblio_view': {},                                      # 「作者・発売日を調べる」の窓の大きさと列の幅
         'window': None, 'maximized': False}
 
     def __init__(self, path):
@@ -120,6 +128,16 @@ def _row(*widgets):
     return row
 
 
+def _checks(items, chosen):
+    """3列に並べたチェックボックスと {項目: QCheckBox}"""
+    grid, boxes = QGridLayout(), {}
+    for i, (key, name) in enumerate(items):
+        boxes[key] = box = QCheckBox(name)
+        box.setChecked(key in chosen)
+        grid.addWidget(box, i // 3, i % 3)
+    return grid, boxes
+
+
 def _note(text):
     note = QLabel(text, objectName='note')
     note.setWordWrap(True)
@@ -157,8 +175,10 @@ class SettingsDialog(QDialog):
                 'viewer': self.viewer.text().strip().strip('"'), 'viewer_args': self.args.text(),
                 'reuse_neeview': self.reuse.isChecked(), 'novel_pages': self.novel.isChecked(),
                 'novel_size': self.novel_size.currentData(),
-                'new_days': self.new_days.value(), 'auto_read': self.auto_read.isChecked(), 'show_deep': self.show_deep.isChecked(),
+                'new_days': self.new_days.value(), 'auto_read': self.auto_read.isChecked(), 'follow_neeview': self.follow.isChecked(), 'show_deep': self.show_deep.isChecked(),
                 'show_undated': self.show_undated.isChecked(), 'show_missing': self.show_missing.isChecked(),
+                'show_news': self.show_news.isChecked(), 'news_days': self.news_days.value(), 'zip_added': self.zip_added.isChecked(),
+                'heads': [k for k, box in self.heads.items() if box.isChecked()],
                 'tips': [k for k, box in self.tips.items() if box.isChecked()]}
 
     # ---- 本棚 ----
@@ -298,6 +318,10 @@ class SettingsDialog(QDialog):
         self.split_archives.setToolTip('NeeView で次の巻へ続けて読むには、分けて並べても解凍が必要です')
         self.split_archives.setChecked(settings['split_archives'])
         form.addRow('', self.split_archives)
+        self.zip_added = QCheckBox('何巻も入った書庫を解凍して追加するとき、1冊ずつ zip にまとめる')
+        self.zip_added.setToolTip('画像フォルダのままになる巻だけが対象です。無圧縮なので画質は変わりません')
+        self.zip_added.setChecked(settings['zip_added'])
+        form.addRow('', self.zip_added)
         self.new_days = QSpinBox(minimum=0, maximum=365, suffix=' 日', specialValueText='付けない')
         self.new_days.setValue(max(0, min(settings['new_days'], 365)))
         self.new_days.setToolTip('再読み込みで新しく見つかった本に「新着」の印を付けておく日数。開くか既読にすると消えます')
@@ -305,6 +329,12 @@ class SettingsDialog(QDialog):
         self.auto_read = QCheckBox('ビューワーで開いた本を既読にする')
         self.auto_read.setChecked(settings['auto_read'])
         form.addRow('', self.auto_read)
+        self.follow = QCheckBox('NeeView で「次のブック」へ進んだ本も既読にする')
+        self.follow.setToolTip('本棚を開いている間だけ、NeeView の窓の題名から見分けます。数秒で通り過ぎた本は既読にしません')
+        self.follow.setChecked(settings['follow_neeview'])
+        self.follow.setEnabled(settings['auto_read'])
+        self.auto_read.toggled.connect(self.follow.setEnabled)
+        form.addRow('', self.follow)
         self.show_deep = QCheckBox('ほかの巻より深いフォルダに本がある棚に印を付ける')
         self.show_deep.setToolTip('NeeView の「次のブック」で飛ばされる本です。棚の見出しの右クリックで取り出せます')
         self.show_deep.setChecked(settings['show_deep'])
@@ -317,11 +347,20 @@ class SettingsDialog(QDialog):
         self.show_missing.setToolTip('発売日を調べたときに選んだ版と、棚にある巻を見比べます。同人誌モードの本棚には出ません')
         self.show_missing.setChecked(settings['show_missing'])
         form.addRow('', self.show_missing)
-        grid, self.tips = QGridLayout(), {}
-        for i, (key, name) in enumerate(TIPS):
-            self.tips[key] = box = QCheckBox(name)
-            box.setChecked(key in settings['tips'])
-            grid.addWidget(box, i // 3, i % 3)
+        self.show_news = QCheckBox('調べてある「これから出る巻」の発売日が来たら、画面の上に知らせる')
+        self.show_news.setToolTip('「閉じる」を押すと「新刊 ▶」に縮みます。棚に加えた巻は消えます')
+        self.show_news.setChecked(settings['show_news'])
+        form.addRow('', self.show_news)
+        self.news_days = QSpinBox(minimum=1, maximum=365, prefix='発売から ', suffix=' 日間')
+        self.news_days.setValue(max(1, min(settings['news_days'], 365)))
+        self.news_days.setToolTip('この日数を過ぎた巻は、お知らせから消えます。「足りない巻」の一覧には残ります')
+        self.news_days.setEnabled(self.show_news.isChecked())
+        self.show_news.toggled.connect(self.news_days.setEnabled)
+        form.addRow('新刊を知らせる期間', self.news_days)
+        grid, self.heads = _checks(HEADS, settings['heads'])
+        self.heads['lack'].setToolTip('発売日を調べたときに選んだ版と、棚にある巻を見比べます。版の記録がない作品は、番号の抜けだけです')
+        form.addRow('棚の名前の横に\n出す項目', grid)
+        grid, self.tips = _checks(TIPS, settings['tips'])
         form.addRow('カーソルを重ねたときに\n出す項目', grid)
         return tab
 

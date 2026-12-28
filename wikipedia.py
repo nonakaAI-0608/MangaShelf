@@ -102,8 +102,9 @@ def _people(text):
         return '' if re.search('イラスト|キャラクター|デザイン|表紙|挿絵', m[1]) and not re.search('著|作画|漫画|原作', m[1]) else m[0]
     text = re.sub(r'[^・、／/&＆,（）()]+[（(]([^（）()]*)[）)]', helper, text)
     text = re.sub(r'（[^（）]*）|\([^()]*\)', '', text)
+    text = re.sub(r'・(?=[A-Za-zＡ-Ｚａ-ｚ][.．]?・)|(?<=・[A-Za-zＡ-Ｚａ-ｚ])・', '\0', text)       # 「藤子・F・不二雄」は1人
     names = [re.sub(r'^.*?[:：]', '', n).strip(' *#;:　') for n in re.split(r'[・、／/&＆,]|\s+\+\s+', text)]
-    return [re.sub(r'\s', '', n) for n in names if n and len(n) <= 20][:4]
+    return [re.sub(r'\s', '', n).replace('\0', '・') for n in names if n and len(n) <= 20][:4]
 
 
 def _heading(text):

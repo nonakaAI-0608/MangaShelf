@@ -10,15 +10,15 @@ import time
 import unicodedata
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QRadioButton,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QRadioButton,
                                QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 import naming
 import trash
 from add_books import TEMP
 from extract import JUNK, safe_part
-from library import (ARCHIVE_EXTS, _CHAPTER, _STRICT_VOLUME, _section, natural_key, parse_volume, split_issue, split_tag,
-                     volume_span, without_section)
+from library import (ARCHIVE_EXTS, COLOR, _CHAPTER, _STRICT_VOLUME, _section, is_bundle, natural_key, parse_volume, split_issue, split_tag,
+                     without_section)
 
 
 class LiftError(Exception):
@@ -93,12 +93,13 @@ def suggest(deep, beside, work):
     return result
 
 
-EDITION = re.compile(r'(?:特装|限定|完全|愛蔵|新装|文庫|カラー|豪華|同梱|ワイド)版')
+EDITION = re.compile(r'(?:特装|限定|完全|愛蔵|新装|文庫|(?:フル|オール)?カラー|豪華|同梱|ワイド)版')
 
 
-def work_title(shelf):
-    """巻の前に付ける名前。子棚なら「作品名 第6部 ストーンオーシャン」。元は別の作品だった子棚は、その名前だけ。"""
-    name = '%s %s' % (shelf.parent, shelf.name) if shelf.child and not shelf.nested else shelf.name
+def work_title(shelf, parent=None):
+    """巻の前に付ける名前。子棚なら「作品名 第6部 ストーンオーシャン」。parent: 親棚の名前を付けるか。None なら棚の設定のとおり"""
+    parent = shelf.parent_first() if parent is None else parent
+    name = '%s %s' % (shelf.parent, shelf.name) if shelf.child and parent else shelf.name
     return safe_part(name.translate(naming.WIDE))
 
 
@@ -106,7 +107,7 @@ def _titled(book, base, width, form, credits):
     """書式 form (naming.build) に当てはめた名前。巻数がはっきりしない本は None"""
     own = split_name(book)[0]
     title = split_tag(own)[1]
-    if book.volumes or book.order[0] >= 1 or split_issue(title) or volume_span(title) or \
+    if book.volumes or book.order[0] >= 1 or split_issue(title) or is_bundle(book) or \
             _CHAPTER.search(title) and not _STRICT_VOLUME.search(title):
         return None
     label = re.fullmatch(r'(\d+)?(\.\d+)?([上中下前後]?)', without_section(book.label))
@@ -122,8 +123,12 @@ def _titled(book, base, width, form, credits):
     elif order[0] == 0 and section:             # 「第7部 ○○」の子棚の「1」
         order = (0.5, section[0]) + order[1:]
     edition = EDITION.search(title)
+    edition = edition.group() if edition else 'カラー版' if COLOR.search(title) else ''
+    whole = unicodedata.normalize('NFKC', base)     # 「カラー版」の子棚や「○○ 完全版」の棚では、作品名にもう入っている
+    if edition in whole or edition.endswith('カラー版') and COLOR.search(whole):
+        edition = ''
     name = naming.build(form, {**credits, '作品名': ' '.join(p for p in parts if p)}, number or '', point or '', part,
-                        edition.group() if edition else '', width)
+                        edition, width)
     # 棚での巻数が変わってしまう名前は使わない
     return name if parse_volume(split_tag(name)[1], book.series_name)[0] == order and safe_part(name) == name else None
 
@@ -154,8 +159,8 @@ def record(log, old, new):
         pass
 
 
-def name_problems(home, items):
-    """{本の path: その名前にできない理由}。items: [(本, 新しい名前)]"""
+def name_problems(home, items, exists=os.path.lexists):
+    """{本の path: その名前にできない理由}。items: [(本, 新しい名前)] / exists: その場所に何かあるか"""
     result, taken = {}, set()
     for b, name in items:
         new = os.path.join(home, name + split_name(b)[1])
@@ -163,7 +168,7 @@ def name_problems(home, items):
             result[b.path] = '使えない名前です'
         elif new.lower() in taken:
             result[b.path] = '同じ名前が2つあります'
-        elif os.path.lexists(new) and _norm(b.path) != _norm(new) and not _norm(b.path).startswith(_norm(new) + os.sep):
+        elif exists(new) and _norm(b.path) != _norm(new) and not _norm(b.path).startswith(_norm(new) + os.sep):
             result[b.path] = '同じ名前がすでにあります'
         taken.add(new.lower())
     return result
@@ -272,6 +277,12 @@ class LiftDialog(QDialog):
         line = QHBoxLayout()
         line.addWidget(QLabel('作品名:'))
         line.addWidget(self.base, 1)
+        self.parent_name = QCheckBox('親棚の作品名を入れる')
+        self.parent_name.setToolTip('「%s」を、子棚の名前の前に付けます。選んだほうを、この子棚の設定として覚えます' % shelf.parent)
+        self.parent_name.setChecked(shelf.parent_first())
+        self.parent_name.setVisible(shelf.child)
+        self.parent_name.toggled.connect(lambda on: self.base.setText(work_title(shelf, on)))
+        line.addWidget(self.parent_name)
         layout.addLayout(line)
         self.form = naming.FormatRow(form, digits, False)
         layout.addWidget(self.form)
@@ -311,6 +322,7 @@ class LiftDialog(QDialog):
     def _fill(self):
         mode = self.mode()
         self.base.setEnabled(mode == 'title')
+        self.parent_name.setEnabled(mode == 'title')
         self.form.setEnabled(mode == 'title')
         form, digits = self.form.value()
         if mode == 'title' and self.form.problem():     # 書きかけ

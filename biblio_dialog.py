@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFormLayout, QHBoxLay
 import biblio
 import missing
 import wikipedia
-from library import parse_volume, show_date
+from library import COLOR, parse_volume, show_date, without_color
 
 PAPER, DIGITAL, WIKI = 'paper', 'digital', 'wikipedia'
 SOURCES = (     # (調べる先, ボタンの名前, 説明, 送り先, 出典)
@@ -39,6 +39,7 @@ class _Search(QObject):
         super().__init__()
         self.stop = False
         self.records, self.total, self.articles = [], 0, []
+        self.borrowed = ''              # カラー版の登録がなく、代わりに調べた元の作品名
         self.thread = threading.Thread(target=self._run, args=(title, author, source, labels, names), daemon=True)
 
     def start(self):
@@ -47,13 +48,20 @@ class _Search(QObject):
 
     def _run(self, title, author, source, labels, names):
         error, digital = '', source == DIGITAL
-        try:
+        def look(title):
             if source == WIKI:
                 self.records, self.articles = wikipedia.search(title)
                 self.total = len(self.records)
             else:
                 biblio.search(title, author, digital, self._report, lambda: self.stop)
-            if source != WIKI and not self.stop:
+        try:
+            look(title)
+            plain = without_color(title)
+            # 題名の似た記事や、元の版の記録だけが見つかることもある
+            if plain != title and not self.stop and not any(COLOR.search(' '.join((r['title'], r['sub'], r['label']))) for r in self.records):
+                self.borrowed = plain
+                look(plain)
+            if source != WIKI and not self.stop and not self.borrowed:
                 self._send(self.more)
                 try:
                     self.records = self.records + biblio.search_more(
@@ -93,15 +101,69 @@ def _period(dates):
     return first if first == last else '%s ～ %s' % (first, last)
 
 
+class _Table(QTableWidget):
+    """列の幅を、見出しの境目のドラッグで変えられる表。変えるまでは、窓の幅に合わせて自動で決める。"""
+
+    def __init__(self, count, stretch):
+        super().__init__(0, count)
+        self.stretch, self.manual, self.fitting = stretch, False, False
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setMinimumSectionSize(36)
+        header.sectionResized.connect(self._resized)
+        header.setToolTip('境目をドラッグすると列の幅を変えられます。境目のダブルクリックで、中の文字がすべて見える幅になります')
+        header.setContextMenuPolicy(Qt.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._menu)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+
+    def _resized(self, *_):
+        self.manual = self.manual or not self.fitting
+
+    def fit(self):
+        """余った幅を stretch の列で分ける。手で変えた後は触らない。"""
+        if self.manual:
+            return
+        self.fitting = True
+        for i in range(self.columnCount()):
+            if i not in self.stretch:
+                self.resizeColumnToContents(i)
+        room = self.viewport().width() - sum(self.columnWidth(i) for i in range(self.columnCount()) if i not in self.stretch)
+        for n, i in enumerate(self.stretch):
+            self.setColumnWidth(i, max(120, room // len(self.stretch) + (n < room % len(self.stretch))))
+        self.fitting = False
+
+    def widths(self):
+        """手で変えた列の幅。変えていなければ None"""
+        return [self.columnWidth(i) for i in range(self.columnCount())] if self.manual else None
+
+    def set_widths(self, widths):
+        if isinstance(widths, list) and len(widths) == self.columnCount() and all(isinstance(w, int) and 0 < w < 5000 for w in widths):
+            for i, w in enumerate(widths):
+                self.setColumnWidth(i, w)
+            self.manual = True
+
+    def _menu(self, pos):
+        menu = QMenu(self)
+        menu.addAction('列の幅を自動に戻す', self.reset).setEnabled(self.manual)
+        menu.exec(self.horizontalHeader().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def reset(self):
+        self.manual = False
+        self.fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
+
+
 def _table(columns, stretch):
-    table = QTableWidget(0, len(columns))
+    table = _Table(len(columns), stretch)
     table.setHorizontalHeaderLabels(columns)
     table.setStyleSheet(STYLE)
     table.verticalHeader().hide()
     table.setSelectionBehavior(QAbstractItemView.SelectRows)
     table.setSelectionMode(QAbstractItemView.SingleSelection)
-    for i in range(len(columns)):
-        table.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch if i in stretch else QHeaderView.ResizeToContents)
     return table
 
 
@@ -132,6 +194,7 @@ class Volumes(QDialog):
         for i, (volume, date) in enumerate(order):
             self.table.setItem(i, 0, _cell(volume or '(巻数なし)'))
             self.table.setItem(i, 1, _cell(show_date(date) or '登録なし'))
+        self.table.fit()
         self.table.cellDoubleClicked.connect(lambda row, _: self.picked.emit(order[row][1]) if order[row][1] else None)
         layout.addWidget(self.table, 1)
         layout.addWidget(QLabel('ダブルクリックすると、元の画面の下の表で選んでいる行に入り、次の行へ進みます。', objectName='note', wordWrap=True))
@@ -144,8 +207,8 @@ class BiblioDialog(QDialog):
     edition に選んだ版の記録 (Store.editions) が入る。版を選ばなかったか、棚の一部の本だけの版なら edition は None
     """
 
-    def __init__(self, parent, title, books, dates, author, publisher, record=None, lack=None, on_save=None, read=None):
-        """books: [(path, 巻名)] / dates: {path: 今の発売日} / record: 前に選んだ版の記録 / lack: 版の全巻を渡すと missing.Lack を返す関数 / read: path の本を開く関数"""
+    def __init__(self, parent, title, books, dates, author, publisher, record=None, lack=None, on_save=None, read=None, name=None, view=None):
+        """books: [(path, 巻名)] / dates: {path: 今の発売日} / record: 前に選んだ版の記録 / lack: 版の全巻を渡すと missing.Lack を返す関数 / read: path の本を開く関数 / name: 棚の作品名。None なら変えられない / view: 前の窓の大きさと列の幅 (self.view())"""
         super().__init__(parent)
         self.setWindowTitle('作者・発売日を調べる')
         title = biblio.search_title(title)
@@ -153,6 +216,7 @@ class BiblioDialog(QDialog):
         self.resize(900, 760)
         self.books, self.before = books, {p: dates.get(p, '') for p, _ in books}
         self.credit = {'author': author, 'publisher': publisher}
+        self.name, self.borrowed = name, ''
         self.job, self.found, self.dates = None, [], {}
         self.record, self.lack, self.edition, self.words = record, lack, None, None
         self.on_save, self.saved, self.volumes = on_save, False, None
@@ -196,6 +260,17 @@ class BiblioDialog(QDialog):
         form = QFormLayout()
         box.addLayout(form)
         self.edits, self.offers = {}, {}
+        self.name_edit = QLineEdit(self.name or '', clearButtonEnabled=True)
+        self.name_edit.setToolTip('棚に出す作品名です。フォルダやファイルの名前は変わりません。空欄にすると、フォルダの名前に戻ります')
+        self.name_offers = [QPushButton(autoDefault=False, visible=False) for _ in range(2)]        # 題名だけ / 副題つき
+        if self.name is not None:
+            form.addRow('棚の作品名', self.name_edit)       # 長い題名でも読めるよう、ボタンは下の行に置く
+            line = QHBoxLayout()
+            for button in self.name_offers:
+                button.clicked.connect(lambda _=False, b=button: self._take_name(b))
+                line.addWidget(button)
+            line.addStretch()
+            form.addRow('', line)
         for key, name in (('author', '作者'), ('publisher', '出版社')):
             self.edits[key] = QLineEdit(self.credit[key], clearButtonEnabled=True)
             self.offers[key] = QPushButton(autoDefault=False, visible=False)
@@ -210,6 +285,7 @@ class BiblioDialog(QDialog):
             self.table.setItem(i, 0, _cell(label))
             self.table.setItem(i, 1, _cell(show_date(self.before[path])))
             self.table.setItem(i, 2, _cell(show_date(self.before[path]), True))
+        self.table.fit()
         self.table.itemChanged.connect(self._mark)
         if read:
             self.table.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -237,6 +313,19 @@ class BiblioDialog(QDialog):
         layout.addLayout(row)
         self._say('「調べる」を押すと、版ごとの候補が並びます。持っている版を選んでください。')
         self.finished.connect(self._closed)
+        view = view if isinstance(view, dict) else {}
+        size = view.get('size')
+        if isinstance(size, list) and len(size) == 2 and all(isinstance(x, int) and 300 < x < 10000 for x in size):
+            area = self.screen().availableSize()
+            self.resize(min(size[0], area.width()), min(size[1], area.height() - 40))
+        if view.get('maximized') is True:
+            self.setWindowState(Qt.WindowMaximized)
+        self.list.set_widths(view.get('columns'))
+
+    def view(self):
+        """次に開くときのために覚えておく、窓の大きさと列の幅。"""
+        size = self.normalGeometry().size() if self.isMaximized() else self.size()
+        return {'size': [size.width(), size.height()], 'maximized': self.isMaximized(), 'columns': self.list.widths()}
 
     def start(self):
         self._start()
@@ -284,6 +373,7 @@ class BiblioDialog(QDialog):
             self.go.setEnabled(True)
 
     def _more(self):
+        self.borrowed = ''
         self._show(self.job.records, self.job.total, False)     # 待たずに選べるよう、ここまでの候補を先に出す
         self.summary += '\n見つからない巻がないか、確かめています…'
         self._say(self.summary)
@@ -291,7 +381,7 @@ class BiblioDialog(QDialog):
 
     def _done(self, error):
         records, total, got_all = self.job.records, self.job.total, not self.job.stop and self.job.total <= biblio.LIMIT
-        articles = self.job.articles
+        articles, self.borrowed = self.job.articles, self.job.borrowed
         self.job = None
         self.go.setText('調べる')
         self.go.setEnabled(True)
@@ -303,7 +393,7 @@ class BiblioDialog(QDialog):
     def _show(self, records, total, got_all, articles=()):
         """候補を並べる。確かめている間に選ばれていた版は、選んだままにする。"""
         before = self._edition()
-        self.found = biblio.editions(records, self.title.text(), self.labels, self.names)
+        self.found = biblio.editions(records, self.borrowed or self.title.text(), self.labels, self.names)
         same = biblio.chosen(self.found, before, {}) if before else None
         self.list.blockSignals(True)
         self.list.clearSelection()
@@ -326,6 +416,7 @@ class BiblioDialog(QDialog):
             link.clicked.connect(lambda _=False, e=e: self._open_volumes(e))
             cells[3].setText('')
             self.list.setCellWidget(i, 3, link)
+        self.list.fit()
         self.list.scrollToTop()
         self.list.blockSignals(False)
         if not self.found and self.words[1] == WIKI:
@@ -336,7 +427,9 @@ class BiblioDialog(QDialog):
             self.summary = (('記事「%s」の' % '」「'.join(articles) if articles else '') +
                       '%d件から、%d とおりの候補が見つかりました。持っている版を選んでください。' % (len(records), len(self.found)) +
                       ('\n全部で%d件あり、途中までの結果です。目当ての版がなければ、作者名を入れて調べ直してください。' % total
-                       if not got_all and total > biblio.PAGE else ''))
+                       if not got_all and total > biblio.PAGE else '') +
+                      ('\nカラー版の登録が見つからないので、「%s」で調べました。発売日は元の版のもので、カラー版の配信日とは違います。%s' % (
+                          self.borrowed, '「電子書籍」で見つかることもあります。' if self.words[1] != DIGITAL else '') if self.borrowed else ''))
             self._say(self.summary)
             if same is not None:
                 kept = self.found[same]['volumes'] == before['volumes']     # 何も増えていなければ、表の入力を残す
@@ -345,6 +438,8 @@ class BiblioDialog(QDialog):
                 self.list.blockSignals(False)
                 if kept:
                     self._tell(self.found[same])
+                return
+            if self.borrowed:
                 return
             again = biblio.chosen(self.found, self.record, {}) if self.record else None
             if again is None and not (self.record and _source_of(self.record) == self.words[1]):    # 別の先では、版の書き方が違う
@@ -381,9 +476,28 @@ class BiblioDialog(QDialog):
                 edit.setText(e[key])
             offer.setText('「%s」にする' % (e[key] if len(e[key]) <= 24 else e[key][:24] + '…').replace('&', '&&'))
             offer.setVisible(bool(e[key]) and e[key] != edit.text())
+        self._offer_names(e)
+
+    def _offer_names(self, e):
+        """選んだ版の作品名を、棚の作品名にするボタンを出す。"""
+        color = COLOR.search(self.title.text()) if self.borrowed else None
+        names = [t + (' ' + color.group() if color else '') for t in biblio.shelf_names(e)]
+        for button, name in zip(self.name_offers, names + [''] * 2):
+            button.setProperty('name', name)
+            button.setText('「%s」にする' % (name if len(name) <= 24 else name[:24] + '…').replace('&', '&&'))
+            button.setToolTip(name)
+            button.setVisible(self.name is not None and bool(name) and name != self.name_edit.text())
+
+    def _take_name(self, button):
+        self.name_edit.setText(button.property('name'))
+        self.name_edit.setCursorPosition(0)
+        self._offer_names(self._edition())
 
     def _tell(self, e):
         """選んだ版の、足りない巻と発売日の分からない巻を知らせる。"""
+        if self.borrowed:
+            self._say(self.summary)
+            return
         if e['part']:
             self._say(self.summary + '\nこの題名の本 %d冊だけに合わせました。ほかの本は今のままです。' % len(e['found']))
             return
@@ -475,10 +589,12 @@ class BiblioDialog(QDialog):
                 return False
         self.dates = dates
         e, self.edition = self._edition(), None
-        if e and e['found'] and not e['part']:
+        if e and e['found'] and not e['part'] and not self.borrowed:
+            # 元の版で調べたカラー版には、版の記録を付けない。元の版にしかない巻を、足りないと数えてしまうため
             self.edition = {**{k: e[k] for k in biblio.EDITION}, 'volumes': e['volumes'], 'words': self.words[0],
                             'digital': self.words[1] == DIGITAL, 'source': self.words[1], 'when': int(time.time())}
         self.author, self.publisher = (self.edits[k].text().strip() for k in ('author', 'publisher'))
+        self.name = None if self.name is None else self.name_edit.text().strip()
         self.saved = True
         if self.on_save:
             self.on_save(self)

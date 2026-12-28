@@ -320,11 +320,12 @@ class CompareWindow(QDialog):
         box.addWidget(pane.info)
         line = QHBoxLayout()
         line.addStretch()
-        pane.big = self._button('大きく表示', lambda: self.set_solo(self.panes.index(pane)))
+        few = len(self.panes) < 4       # 4冊では短い文字にする。縦置きのモニター (幅 1080) に収まるように
+        pane.big = self._button('大きく表示' if few else '大きく', lambda: self.set_solo(self.panes.index(pane)))
         line.addWidget(pane.big)
-        pane.trash = self._button('ごみ箱へ移す…', lambda: self._trash(pane))
+        pane.trash = self._button('ごみ箱へ移す…' if few else 'ごみ箱へ…', lambda: self._trash(pane))
         line.addWidget(pane.trash)
-        show = self._button('場所を表示', lambda: subprocess.Popen('explorer /select,"%s"' % path))
+        show = self._button('場所を表示' if few else '場所', lambda: subprocess.Popen('explorer /select,"%s"' % path))
         show.setToolTip('エクスプローラーで表示します')
         line.addWidget(show)
         box.addLayout(line)
@@ -344,6 +345,7 @@ class CompareWindow(QDialog):
         self.solo, self.wheel = index, 0
         self.setUpdatesEnabled(False)       # 切り替わる途中の並びを見せない
         self._update_state()
+        self.layout().activate()            # 並べていたときの最小の幅が残っていると、画面より広い窓になる
         if entering:
             self.was_max, self.normal = self.isMaximized(), self.normalGeometry()
             if self.was_max:            # 最大化のまま全画面にすると、戻したときに窓の大きさが元のままになる

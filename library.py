@@ -292,6 +292,15 @@ def auto_details(book):
 # 1つの書庫に何巻分も入っているときは、巻ごとに1冊 (kind は 'part') とし、
 # 「作品.zip\\フォルダ\\第01巻」のように続けた path で表す。NeeView はこの形のまま開ける。
 
+# カラー版の本の名前。モノクロ版と同じ巻でも、別の本として扱う
+COLOR = re.compile(r'(?:フル|オール)?カラー版|(?:フル|オール)カラー|(?<![a-z])colou?r(?:ed)?(?![a-z])', re.I)
+
+
+def without_color(title):
+    """「作品 カラー版」→「作品」。カラー版でなければ、そのまま"""
+    return re.sub(r'\s*[\[(（【]\s*[\])）】]', '', COLOR.sub('', title)).strip(' -:：　') or title
+
+
 def real_file(path):
     """実際にあるファイルの path。書庫の中の巻なら、その書庫。"""
     end = path.find(os.sep)
@@ -315,6 +324,22 @@ def volume_span(name):
     m = _SPAN.search(unicodedata.normalize('NFKC', name).strip())
     first, last = map(int, m.groups()) if m else (0, 0)
     return (first, last) if first < last else None
+
+
+# 「01-06」のような、何巻分かをまとめた本。「第08.5巻 - 13AB.xx」のように、後ろが数字で始まる別の語なら巻の範囲ではない
+_LAST = r'\d+(?!\d|\.\d|(?!vol)[a-z]{2})'
+_BUNDLE = re.compile(r'(?<![\d.])\d+\s*[-~〜～]\s*' + _LAST, re.I)
+_BUNDLED = re.compile(r'(?<![\d.])\d+\s*巻?\s*[-~〜]\s*(?:第|v(?:ol)?\.?)?\s*' + _LAST + r'\s*巻?', re.I)
+_ONE = re.compile(r'(?<![全\d.])(\d+(?:\.\d+)?)\s*[巻集冊]|(?<![a-z])v(?:ol(?:ume)?)?[\s._]*(\d+(?:\.\d+)?)(?![\d.])', re.I)
+
+
+def is_bundle(book):
+    """何巻分かをまとめた本か。「作品 v01-10 - 作品 第03巻」は、まとめた書庫から取り出した3巻だけの本なので含めない。"""
+    text = unicodedata.normalize('NFKC', book.title)
+    if not _BUNDLE.search(text) and not volume_span(text):
+        return False
+    rest = _BUNDLED.sub(' ', text)
+    return not any(float(m[1] or m[2]) == book.order[1] for m in _ONE.finditer(rest))
 
 
 def inner_volumes(images):
@@ -405,7 +430,7 @@ class Book:
 class Series:
     __slots__ = ('key', 'name', 'kana', 'group', 'books', 'search', 'publisher', 'author',
                  'single', 'details', 'parent', 'parent_key', 'places', 'heading', 'total', 'names', 'made', 'child',
-                 'above', 'above_key', 'subs', 'reading', 'top_reading', 'original', 'nested', 'released', 'numbered')
+                 'above', 'above_key', 'subs', 'reading', 'top_reading', 'original', 'nested', 'released', 'numbered', 'with_parent')
 
     def __init__(self, key, name, kana):
         self.key, self.name, self.kana = key, name, kana
@@ -421,6 +446,7 @@ class Series:
         self.released = ''          # いちばん古い巻の発売日 (set_released)。見出しに出す
         self.numbered = False       # 題名の代わりに「第○巻」と出す子棚 (all_numbered)
         self.nested = False         # 元は別の作品だった子棚 (nest_work)
+        self.with_parent = None     # 名前をそろえるとき、親棚の作品名を前に付けるか。選んでいなければ None (parent_first)
         self.child = False          # 通常の本棚の作品の中に、利用者が作った子棚
         self.parent = self.parent_key = ''      # 親棚の名前と key
         self.above = self.above_key = ''        # 孫棚なら、子棚の名前と key (parent は孫棚でも親棚)。孫棚は同人誌モードだけ
@@ -450,6 +476,13 @@ class Series:
     def search_text(self, book):
         words = [self.search, book.search]
         return ' '.join(words + [fold(v) for v in self.info(book).values()] if self.single else words)
+
+    def parent_first(self):
+        """名前をそろえるとき、親棚の作品名を前に付けるか。選んでいなければ、子棚の名前だけで何の作品か分かるものには付けない。"""
+        if not self.child or self.with_parent is not None:
+            return bool(self.child and self.with_parent)
+        main = re.sub(r'[〜～~].*', '', fold(self.parent)).strip()
+        return not self.nested and not (main and main in fold(self.name))
 
     def with_books(self, books):
         part = copy.copy(self)
@@ -538,7 +571,7 @@ def folder_place(book, children):
 
     children: {作品の key: {'name', 'kana', 'shelves': [子棚]}}
     子棚: {'id', 'name', 'folders': [中の本を入れるフォルダ], 'works': [この子棚にした、元は別の作品の key],
-           'of': その作品と一緒に入ってきた子棚なら、作品の key}。works と of は、あるときだけ
+           'of': その作品と一緒に入ってきた子棚なら、作品の key, 'with_parent': Series.with_parent}。works から後は、あるときだけ
     """
     page = book.series_key.split('/', 1)[0] + '/'
     work, best = [book.series_key, ''], -1
@@ -624,6 +657,7 @@ def build_shelves(books, publishers={}, authors={}, orders={}, children={}, plac
             s = shelves[key][c['id']] = Series(child_key(key, c['id']), c['name'], '')
             s.child, s.group, s.parent, s.parent_key = True, main.group, name, key
             s.top_reading, s.nested = main.reading, bool(c.get('works'))
+            s.with_parent = c.get('with_parent')
             s.names = main.names + [(c['id'], c['name'])]
     for b in books:
         key, child_id = places.get(b.path, ('', ''))
@@ -1239,6 +1273,12 @@ class Store:
             self.db.executemany('DELETE FROM insides WHERE path=?', old)
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('inside_rule', ?)", (INSIDE_RULE,))
         self.insides = {r[0]: (r[1], r[2], json.loads(r[3])) for r in self.db.execute('SELECT * FROM insides')}
+        # 前の版では、何巻も入った書庫の場所を変えると、1冊だけの本になっていた。同じファイルの前の記録から戻す
+        packed = {row[:2]: row[2] for row in self.insides.values() if row[2]}
+        for path, (mtime, size, names) in list(self.insides.items()):
+            if not names and (mtime, size) in packed:
+                self.insides[path] = mtime, size, packed[mtime, size]
+                self.db.execute('UPDATE insides SET names=? WHERE path=?', (json.dumps(packed[mtime, size], ensure_ascii=False), path))
 
     def close(self):
         with self.lock:
@@ -1345,6 +1385,11 @@ class Store:
                 if same and b.path not in getattr(self, table):
                     self._set_names(table, b.path, max(values) if table == 'reads' else values[0])
 
+    def inner_orders(self, book):
+        """何巻も入っている書庫の、中の巻の順番 (Book.order)。"""
+        names = self.insides.get(os.path.normcase(book.path), (0, 0, ()))[2]
+        return [parse_volume(split_tag(n.rsplit('/', 1)[-1])[1], book.series_name)[0] for n in names]
+
     def mark_volumes(self, books):
         """何巻も入っている書庫に、巻数と「1～11」のような巻名を付ける。"""
         for b in books:
@@ -1354,7 +1399,7 @@ class Store:
             if not names or (mtime, size) != (b.mtime, b.size):
                 continue
             b.volumes = len(names)
-            orders = [parse_volume(split_tag(n.rsplit('/', 1)[-1])[1], b.series_name)[0] for n in names]
+            orders = self.inner_orders(b)
             numbers = [o[1] for o in orders if o[0] == 0]
             if numbers and min(numbers) < max(numbers):
                 b.order, b.label = (0, min(numbers), 0), '%d～%d' % (min(numbers), max(numbers))
@@ -1369,6 +1414,16 @@ class Store:
                 values = getattr(self, table)
                 if table not in ('moves', 'places') and old in values and folder not in values:
                     self._set_names(table, folder, values[old])
+
+    def inherit(self, old, paths):
+        """重複した本 old を消すときに、残す本 paths へ、付けた記録を写す。残す本に同じ記録があれば、そのままにする。"""
+        for table in ('tags', 'ratings', 'favorites', 'memos', 'reads', 'dates', 'skips'):
+            if table == 'dates' and getattr(old, 'volumes', 0):     # 何巻も入った書庫の発売日は、どの巻のものか分からない
+                continue
+            values = getattr(self, table)
+            for path in paths:
+                if old.path in values and path not in values:
+                    self._set_names(table, path, values[old.path])
 
     def _follow_moved(self, gone, new):
         """エクスプローラーなどで場所が変わった本を見つけ、入力した情報を引き継ぐ。"""
@@ -1436,7 +1491,12 @@ class Store:
                 if find == self.thumb_path and old.state == READY:
                     new.state = PENDING         # 作り直す
         if kind == 'archive':
-            self.set_inside(new, [])    # 1冊だと分かっているので、中を調べ直さない
+            if old.kind != 'archive':
+                self.set_inside(new, [])    # 1冊だと分かっているので、中を調べ直さない
+            else:                           # 場所や名前が変わっただけなら、中の巻は同じ
+                mtime, size, names = self.insides.get(os.path.normcase(old.path), (0, 0, ()))
+                if (mtime, size) == (new.mtime, new.size):
+                    self.set_inside(new, names)
         with self.lock:
             self.db.execute('BEGIN')
             try:

@@ -6,6 +6,7 @@ NeeView 自身が使っている受け口(名前付きパイプ)へ同じ命令�
 import ctypes
 import json
 import os
+import re
 import struct
 import subprocess
 import winreg
@@ -26,6 +27,7 @@ for _f in (_user.IsWindowVisible, _user.IsIconic, _user.SetForegroundWindow):
 _user.AllowSetForegroundWindow.argtypes = (wintypes.DWORD,)
 _user.ShowWindow.argtypes = wintypes.HWND, ctypes.c_int
 _user.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+_user.GetWindowTextW.argtypes = wintypes.HWND, wintypes.LPWSTR, ctypes.c_int
 _user.GetWindow.argtypes = wintypes.HWND, wintypes.UINT
 _user.GetWindow.restype = wintypes.HWND
 _user.GetWindowThreadProcessId.argtypes = wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
@@ -76,6 +78,58 @@ def find_window(exe, hidden=False):
         return True
     _user.EnumWindows(_ENUM(visit), 0)
     return (found + tray)[0] if found or tray else None
+
+
+# NeeView の題名「本の名前 (3 / 214) - ページの名前」
+_TITLE = re.compile(r'(.+?) \([^()/]*\d[^()/]*/[^()/]*\d[^()/]*\)(?: - |$)')
+
+
+def book_in_title(title):
+    """NeeView の窓の題名から、開いている本の名前。読み込み中や、題名の形を変えてあるときは ''"""
+    m = _TITLE.match(title)
+    return m[1] if m else ''
+
+
+def shown_book(exe):
+    """NeeView の画面に出ている本の名前 (拡張子つき)。開いていないか、読み取れなければ ''。窓の題名を見るだけで、NeeView には何も送らない。"""
+    window = find_window(exe)
+    if not window:
+        return ''
+    size = _user.GetWindowTextLengthW(window[0]) + 1
+    text = ctypes.create_unicode_buffer(size)
+    _user.GetWindowTextW(window[0], text, size)
+    return book_in_title(text.value)
+
+
+class Follower:
+    """NeeView に出ている本が変わったら、1度だけ知らせる。続けて LOOKS 回同じ本が見えてから。早送りで通り過ぎた本は数えない。"""
+    LOOKS = 3
+
+    def __init__(self):
+        self.now = self.told = None
+        self.count = 0
+
+    def see(self, name):
+        """name: 今出ている本。新しく落ち着いた本ならその名前、でなければ '' を返す"""
+        if self.now is None:        # 見始める前から出ていた本
+            self.now = self.told = name
+            return ''
+        if name != self.now:
+            self.now, self.count = name, 0
+        self.count += 1
+        if name and name != self.told and self.count >= self.LOOKS:
+            self.told = name
+            return name
+        return ''
+
+
+def find_shown(books, name, near=''):
+    """名前が name の本。同じ名前の本がいくつもあれば、near と同じフォルダの本。決められなければ None"""
+    found = [b for b in books if os.path.basename(b.path).lower() == name.lower()]
+    if len(found) > 1:
+        home = os.path.normcase(os.path.dirname(near))
+        found = [b for b in found if os.path.normcase(os.path.dirname(b.path)) == home]
+    return found[0] if len(found) == 1 else None
 
 
 def major_version(exe):

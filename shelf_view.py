@@ -46,6 +46,10 @@ def ui_font(size, bold=False):
     return _fonts[size, bold]
 
 
+ALL_HEADS = ('subs', 'count', 'author', 'publisher', 'released', 'lack', 'packed')
+LACK_WIDTH = 260        # 見出しに足りない巻を並べる幅。超えるときは冊数だけにする
+
+
 @lru_cache(maxsize=20000)
 def fit_text(text, size, bold, width):
     """幅に収まるように省略した文字と、その幅。"""
@@ -130,6 +134,8 @@ class ShelfView(QAbstractScrollArea):
         self.anchor = None          # Shift で範囲を選ぶときの起点 (棚番号, 本番号)
         self.double_click = True
         self.new_days = NEW_DAYS    # 新着の印を付けておく日数
+        self.heads = set(ALL_HEADS)     # 見出しの作品名の横に出す項目 (settings_dialog.HEADS)
+        self.lacks = {}             # 見出しに出す足りない巻 {棚の key: (「5～19、21～23」, 冊数)}
         self.tips = set()           # カーソルを重ねたときに出す項目 (settings_dialog.TIPS)
         self.speed = 1.5            # スクロールの速さ
         self.layout_rows = []       # 棚ごとの (上端, 高さ, 段数, 1段の冊数)
@@ -295,17 +301,25 @@ class ShelfView(QAbstractScrollArea):
         s = self.shelves[row]
         width = self.viewport().width()
         limit = self._max_offset(row)
-        texts = ('%d棚' % s.heading, '%d冊' % s.total) if s.heading else (
-            '%d棚' % s.subs if s.subs else '', '%d冊' % (s.total if s.subs else len(s.books)), s.author, s.publisher,
-            show_date(s.released))
+        items = {'subs': '%d棚' % (s.heading or s.subs) if s.heading or s.subs else '',
+                 'count': '%d冊' % (s.total if s.heading or s.subs else len(s.books))}
+        if not s.heading:
+            items.update(author=s.author, publisher=s.publisher, released=show_date(s.released))
+        author = s.author if 'author' in self.heads and not s.heading else ''
         deep = self._deep_mark(s)
-        texts += (deep,)
         page = '' if s.parent else self.page_names.get(s.page_id)
-        texts, space = [t for t in ('【%s】' % page if page else '',) + texts if t], max(260, min(460, int(width * 0.4))) + (150 * deep.count('⚠') if deep else 0)
+        texts = ('【%s】' % page if page else '',) + tuple(t for k, t in items.items() if k in self.heads)
+        lack = self._lack_mark(s)
+        if lack:        # 作品名が縮まない幅があるときだけ、足りない巻を並べる。なければ冊数だけ
+            rest = fit_text('   '.join(t for t in texts + (deep, lack) if t), 13, False, 9999)[1]
+            room = width - MARGIN - TITLE_X - self._indent(row) - 12 - (200 if limit else 0)
+            if fit_text(lack, 13, False, 9999)[1] > LACK_WIDTH or fit_text(s.name, self._title_px(row), True, 9999)[1] + rest > room:
+                lack = '足りない巻: %d冊' % self.lacks[s.key][1]
+        texts, space = [t for t in texts + (lack, deep) if t], max(260, min(460, int(width * 0.4))) + (150 * deep.count('⚠') if deep else 0) + (fit_text(lack, 13, False, 9999)[1] + 12 if lack else 0)
         note, note_w = fit_text('   '.join(texts), 13, False, 9999)
-        if note_w > space and s.author and not s.heading:       # 長い作者名だけを縮めて、後ろの出版社と発売日を残す
-            i, author_w = texts.index(s.author), fit_text(s.author, 13, False, 9999)[1]
-            texts[i] = fit_text(s.author, 13, False, max(60, space - (note_w - author_w)))[0]
+        if note_w > space and author:       # 長い作者名だけを縮めて、後ろの出版社と発売日を残す
+            i, author_w = texts.index(author), fit_text(author, 13, False, 9999)[1]
+            texts[i] = fit_text(author, 13, False, max(60, space - (note_w - author_w)))[0]
         note, note_w = fit_text('   '.join(texts), 13, False, space)
         left = TITLE_X + self._indent(row)
         room = width - MARGIN - left - note_w - 12 - (200 if limit else 0)
@@ -316,9 +330,13 @@ class ShelfView(QAbstractScrollArea):
             track = QRectF(x, self._top(row) + self.header / 2 - 6, max(80, width - MARGIN - x), 8)
         return name, note, name_w, note_w, track
 
+    def _lack_mark(self, shelf):
+        shown = 'lack' in self.heads and not shelf.heading and shelf.key in self.lacks
+        return '足りない巻: ' + self.lacks[shelf.key][0] if shown else ''
+
     def _deep_mark(self, shelf):
         count = 0 if shelf.heading else self.deep.get(shelf.key, 0)
-        packed = sum(b.volumes > 0 for b in shelf.books)
+        packed = sum(b.volumes > 0 for b in shelf.books) if 'packed' in self.heads else 0
         return '   '.join(['⚠ 解凍が必要な書庫 %d冊' % packed] * (packed > 0) + ['⚠ 深いフォルダに%d冊' % count] * (count > 0))
 
     def _thumb(self, row, track):

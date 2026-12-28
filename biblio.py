@@ -265,6 +265,20 @@ def search_title(name):
     return re.sub(r'\s*[(（](?:原作|漫画|小説|ラノベ|ライトノベル|コミックス?)[)）]$', '', name)
 
 
+def main_title(title):
+    """「作品〜副題〜」とひと続きになっている題名の、副題を除いた部分。"""
+    m = re.fullmatch(r'(.*[^\s〜～~])\s*[〜～~][^〜～~]+[〜～~]\s*', title)
+    return m[1] if m else title
+
+
+def shelf_names(e):
+    """版の題名から、棚の作品名にする候補。[題名, 副題も付けた題名]"""
+    title, sub = e['title'], e['sub']
+    if not sub and main_title(title) != title:
+        return [main_title(title), title]
+    return [title] + ([title + (' ' + sub if sub.endswith('版') else '～%s～' % sub)] if sub else [])
+
+
 def file_title(path):
     """本の名前。拡張子を除く。"""
     return re.sub(r'\.(?:[A-Za-z][A-Za-z0-9]{1,3}|7z)$', '', os.path.basename(path))
@@ -540,7 +554,8 @@ def editions(records, title, labels, names=None):
             authors = Counter(tuple(r['authors']) for r in items).most_common(1)[0][0]
             result.append({'title': common('title'), 'sub': common('sub'), 'label': common('label'),
                            'publisher': common('publisher'), 'author': '、'.join(authors[:3]), 'volumes': volumes, 'records': items,
-                           'exact': plain(bare(title)) in (plain(common('title')), plain(common('title') + common('sub')))})
+                           # 副題は、国会図書館では sub に、Wikipedia では題名に続けて入っている
+                           'exact': plain(bare(title)) in (plain(common('title')), plain(common('title') + common('sub')), plain(main_title(common('title'))))})
             more = unmarked(result[-1], records)
             if more:
                 volumes.update(more)

@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 
 from library import ARCHIVE_EXTS, BOOK_EXTS, FOLDER_BOOK_MIN_IMAGES, IMAGE_EXTS
 
@@ -20,6 +21,76 @@ CHUNK = 1 << 20
 
 class ExtractError(Exception):
     pass
+
+
+# ---- 失敗の記録 --------------------------------------------------------
+
+log = None              # 解凍できなかった書庫を書き足すファイル。画面を開いたときに決まる
+LOG_MAX = 512 * 1024    # これより大きくなったら、古いほうの半分を消す
+
+
+def _vint(data, at):
+    """rar5 の可変長の整数。(値, 次の位置)"""
+    value = shift = 0
+    while True:
+        value |= (data[at] & 0x7f) << shift
+        shift += 7
+        at += 1
+        if not data[at - 1] & 0x80:
+            return value, at
+
+
+def describe(path):
+    """拡張子ではなく中身の先頭から見た形式。「rar (古い形式・ソリッド圧縮)」など"""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read(256)
+    except OSError as e:
+        return '開けません (%s)' % (e.strerror or e)
+    try:
+        if data.startswith(b'Rar!\x1a\x07\x00'):
+            flags = data[10] | data[11] << 8
+            marks = ['古い形式'] + [t for bit, t in ((8, 'ソリッド圧縮'), (1, '分割'), (0x80, '目次も暗号化')) if flags & bit]
+        elif data.startswith(b'Rar!\x1a\x07\x01\x00'):
+            _, at = _vint(data, 12)
+            kind, at = _vint(data, at)
+            marks = ['新しい形式']
+            if kind == 4:
+                marks.append('目次も暗号化')
+            else:
+                extra, at = _vint(data, at)
+                for bit in (1, 2):
+                    if extra & bit:
+                        _, at = _vint(data, at)
+                flags, _ = _vint(data, at)
+                marks += [t for bit, t in ((4, 'ソリッド圧縮'), (1, '分割')) if flags & bit]
+        else:
+            return next((name for head, name in ((b'PK\x03\x04', 'zip'), (b'PK\x05\x06', 'zip (空)'), (b'PK\x07\x08', 'zip (分割)'),
+                                                 (b"7z\xbc\xaf'\x1c", '7z')) if data.startswith(head)), '不明 (先頭: %s)' % data[:8].hex(' '))
+        return 'rar (%s)' % '・'.join(marks)
+    except IndexError:
+        return 'rar (途中で切れています)'
+
+
+def record_failure(path, reason, out=''):
+    """後から原因を調べられるように、解凍できなかった書庫の形式と理由を書き足す。out: 解凍先"""
+    if not log:
+        return
+    try:
+        size = '%.1f MB (%d バイト)' % (os.path.getsize(path) / 2 ** 20, os.path.getsize(path))
+    except OSError:
+        size = '不明'
+    try:
+        if os.path.exists(log) and os.path.getsize(log) > LOG_MAX:
+            with open(log, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+            with open(log, 'w', encoding='utf-8') as f:
+                f.write(text[text.find('\n\n', len(text) // 2) + 2:])
+        with open(log, 'a', encoding='utf-8', errors='replace') as f:
+            f.write('%s\n  書庫: %s\n  形式: %s\n  大きさ: %s\n%s  理由: %s\n\n' % (
+                time.strftime('%Y-%m-%d %H:%M:%S'), path, describe(path), size, '  解凍先: %s\n' % out if out else '', reason))
+    except OSError:
+        pass
 
 
 def can_extract(path):

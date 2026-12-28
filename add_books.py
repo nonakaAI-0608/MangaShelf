@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import threading
+import time
 from collections import Counter, namedtuple
 
 from PySide6.QtCore import QEventLoop, QObject, Qt, QTimer, Signal
@@ -20,7 +21,7 @@ import extract as unzip
 import trash
 import yomi
 from library import (BOOK_EXTS, FOLDER_BOOK_MIN_IMAGES, IMAGE_EXTS, MAX_DEPTH, fold, folder_names, guess_series, is_under,
-                     page_bases, parse_volume, shelf_key, traced, split_folder_name, split_tag)
+                     new_page, page_bases, parse_volume, scan, shelf_key, traced, split_folder_name, split_tag)
 
 TEMP = '.追加中_'       # コピーしている間の名前。「.」で始まるものは走査で読み飛ばされる
 CHUNK = 4 * 2 ** 20
@@ -30,7 +31,8 @@ WIDE = str.maketrans('\\/:*?"<>|', '＼／：＊？”＜＞｜')
 # 1つ分の作業。how: move / copy / extract。kind: 棚に出るときの kind_of()
 # loose: tops のうち、フォルダに入っていないファイル
 # spread: 解凍した中身 (tops) を、dst の中へ直接並べる。そうでなければ dst というフォルダになる
-Op = namedtuple('Op', 'src dst how kind spread tops size loose', defaults=(False, (), 0, ()))
+# zipped: 解凍してできた画像フォルダの巻を、1冊ずつ zip にまとめる
+Op = namedtuple('Op', 'src dst how kind spread tops size loose zipped', defaults=(False, (), 0, (), False))
 
 
 class Stopped(Exception):
@@ -174,14 +176,18 @@ def choices(pages, page, names, title, books, kinds, renames={}, children={}, mo
     return result
 
 
-def root_choice(found, page, shelf_folder=''):
-    """候補 found のうち、本棚に登録したフォルダへそのまま入れるものの番号。なければ None
+def root_choice(found, page, shelf_folder='', files=False):
+    """候補 found のうち、本棚に登録したフォルダへ入れるものの番号。なければ None
 
     登録したフォルダが複数あれば、落とした棚の本があるほう (shelf_folder)。
+    files: 落としたのが本のファイルだけか。そのまま置くより、名前を付けた作品フォルダに入れるほうを先に選ぶ。
     """
     roots = [os.path.normpath(r) for r in page['roots']]
     roots.sort(key=lambda r: not (shelf_folder and inside(shelf_folder, r)))
     for r in roots:
+        fresh = next((i for i, c in enumerate(found) if same(c.folder, r) and c.new), None)
+        if files and fresh is not None:
+            return fresh
         here = [i for i, c in enumerate(found) if same(c.folder, r) and not c.new]
         if here and all(found[i].names is not None for i in here):      # 「棚に表示」の候補だけがあるとき
             here = [len(found)]
@@ -197,17 +203,32 @@ def item_name(path):
     return os.path.splitext(name)[0] if os.path.isfile(path) else name
 
 
-def targets(paths, kinds, choice, page, how='move', name='', names={}, infos={}, child=''):
+def mixes(folder, page, books):
+    """このフォルダに本のファイルを直接入れると、中の別の作品まで1つの棚にまとまってしまうか。
+
+    画像フォルダの本だけなら起きないが、zip にすると「本が直接入っているフォルダ」になる (library.scan の作品の決め方)。
+    """
+    name = os.path.basename(folder)
+    if page['single'] or split_tag(name)[0] or split_folder_name(name)[2] or any(same(folder, r) for r in page['roots']):
+        return False
+    here = [b for b in books if is_under(b.path, folder)]
+    return any(b.folder and not same(b.folder, folder) for b in here) and \
+        not any(b.kind != 'folder' and same(os.path.dirname(b.file), folder) for b in here)
+
+
+def targets(paths, kinds, choice, page, how='move', name='', names={}, infos={}, child='', zipped=False, books=(), works={}):
     """[Op, ...]。
 
-    name: 作る作品フォルダの名前。空なら本ごとに決める / names: {path: 入れるときのフォルダ名}
+    name: 作る作品フォルダの名前。空なら本ごとに決める / works: 作品が何種類かあるとき {work_name(): 作る作品フォルダの名前}
+    names: {path: 入れるときのフォルダ名}
     infos: {解凍する書庫: extract.inspect() の結果} / child: 中に作る子棚の名前。その名前のフォルダを作って入れる
+    zipped: 何巻も入った書庫を解凍したら、1冊ずつ zip にまとめる / books: 棚にあるすべての本
     """
     result = []
     for p in paths:
         folder = os.path.join(choice.folder, clean_name(child)) if child else choice.folder
         if choice.new and kinds[p] in ('file', 'images'):
-            folder = os.path.join(folder, clean_name(name) or work_name(p))
+            folder = os.path.join(folder, clean_name(name) or clean_name(works.get(work_name(p), '')) or work_name(p))
         info = infos.get(p)
         if info is None:
             result.append(Op(p, os.path.join(folder, clean_name(names.get(p, '')) or os.path.basename(p)), how, kinds[p]))
@@ -216,9 +237,18 @@ def targets(paths, kinds, choice, page, how='move', name='', names={}, infos={},
         # 通常の本棚では、作品フォルダの中に巻のフォルダを直接並べる。間にフォルダを挟むと別の作品になることがある
         spread = info['many'] and not page['single'] and (
             choice.new or not any(same(folder, r) for r in page['roots']))
+        if spread and choice.names and taken(folder, info, zipped):
+            spread = False      # 同じ名前の巻がある。書庫の名前のフォルダに入れ、アプリの中で同じ棚に出す
         result.append(Op(p, folder if spread else os.path.join(folder, own), 'extract',
-                         'folder' if info['many'] else 'images', spread, tuple(info['tops']), info['size'], tuple(info.get('loose', ()))))
+                         'folder' if info['many'] else 'images', spread, tuple(info['tops']), info['size'], tuple(info.get('loose', ())),
+                         zipped and info['many'] and not (spread and mixes(folder, page, books))))
     return result
+
+
+def taken(folder, info, zipped):
+    """解凍してできる巻のうち、folder に同じ名前のものがすでにあるもの。"""
+    return [t for t in info['tops'] if t not in info.get('loose', ()) and (
+        os.path.lexists(os.path.join(folder, t)) or zipped and os.path.lexists(os.path.join(folder, t + '.zip')))]
 
 
 def shown_names(page, names, src, kind):
@@ -242,6 +272,8 @@ def problem(ops, pages, books):
             return '自分の中へは移せません: ' + name
         if any(inside(b.file, src) for b in books) or any(inside(r, src) for p in pages for r in p['roots'] + p['works']):
             return 'すでに本棚にある本です: %s\n棚の間の移動は、本の長押しか右クリックの「別の棚へ移す」で行えます。' % name
+        if op.zipped and op.spread and name not in op.loose and os.path.lexists(dst + '.zip'):
+            return '同じ名前のものがすでにあります: %s.zip\n上書きはしません。どちらかの名前を変えてから、もう一度お試しください。' % name
         loose = op.how == 'extract' and op.spread and name in op.loose      # 配布元の案内など。解凍するときに中身を確かめる
         if os.path.lexists(dst) and not (loose and os.path.isfile(dst)):
             return '同じ名前のものがすでにあります: %s\n上書きはしません。どちらかの名前を変えてから、もう一度お試しください。' % name
@@ -253,19 +285,24 @@ def problem(ops, pages, books):
     return ''
 
 
-def twins(paths, choice, books):
-    """移す本のうち、その作品の棚にすでに同じ巻があるもの。"""
+def twins(paths, choice, books, infos={}):
+    """移す本のうち、その作品の棚にすでに同じ巻があるもの。infos: 解凍する書庫の中身。中の巻も1冊ずつ調べる"""
     if not choice.names or '/' not in str(choice.names[0][0]):
         return []
     key = choice.names[0][0]
     have = {b.order for b in books if b.series_key == key and b.order[0] < 1}
     series = next((b.series_name for b in books if b.series_key == key), '')
     result = []
+    names = []
     for p in paths:
-        name = os.path.basename(p)
-        if kind_of(p) == 'folder':
-            continue
-        title = split_tag(os.path.splitext(name)[0] if os.path.isfile(p) else name)[1]
+        info, name = infos.get(p), os.path.basename(p)
+        if info and info['many']:
+            names += [(t, os.path.splitext(t)[0] if os.path.splitext(t)[1].lower() in BOOK_EXTS else t)
+                      for t in info['tops'] if t not in info.get('loose', ()) or os.path.splitext(t)[1].lower() in BOOK_EXTS]
+        elif kind_of(p) != 'folder':
+            names.append((name, os.path.splitext(name)[0] if os.path.isfile(p) else name))
+    for name, title in names:
+        title = split_tag(title)[1]
         if parse_volume(title, series)[0] in have:
             result.append(name)
     return result
@@ -396,8 +433,37 @@ def clashes(folder, names):
     return result
 
 
-def unpack(op, progress=lambda size: None, stopped=lambda: False):
-    """書庫を解凍し、できたものの path を返す。そろってから名前を付けるので、途中の状態は棚に出ない。"""
+def zip_volumes(folder, progress=lambda size: None, stopped=lambda: False, note=lambda name: None):
+    """解凍したばかりの folder の中の画像フォルダの巻を、1冊ずつ「巻の名前.zip」にする。まとめられなかった [(名前, 理由)] を返す。
+
+    どれが1冊かは、棚に並べるときと同じ決め方にする。元のフォルダは今作ったものなので、中身を照合できたらごみ箱を通さずに消す。
+    """
+    import pack
+    left = []
+    books = scan([new_page(1, '', works=[folder])], hide_extracted=False).books
+    for b in books:
+        if b.kind != 'folder' or same(b.path, folder) or any(x is not b and is_under(x.path, b.path) for x in books):
+            continue
+        name = os.path.basename(b.path)
+        note(name)
+        try:
+            pack.make_zip(b.path, progress, stopped)
+        except (pack.PackError, OSError) as e:      # 中に別の本もあるときなど。フォルダのまま入れる
+            left.append((name, str(e)))
+            continue
+        for wait in (0.5, 1, 0):        # ウイルス対策ソフトなどが読んでいる間は消せない
+            shutil.rmtree(b.path, ignore_errors=bool(wait))
+            if not os.path.lexists(b.path):
+                break
+            time.sleep(wait)
+    return left
+
+
+def unpack(op, progress=lambda size: None, stopped=lambda: False, note=lambda name: None, left=None):
+    """書庫を解凍し、できたものの path を返す。そろってから名前を付けるので、途中の状態は棚に出ない。
+
+    note: zip にまとめている巻の名前を受け取る / left: zip にまとめられなかった [(名前, 理由)] を足す一覧
+    """
     parent = op.dst if op.spread else os.path.dirname(op.dst)
     if shutil.disk_usage(parent).free < op.size + 50 * 2 ** 20:
         raise OSError('解凍先のドライブの空きが足りません')
@@ -409,6 +475,10 @@ def unpack(op, progress=lambda size: None, stopped=lambda: False):
     try:
         if not unzip.extract(op.src, temp, progress, stopped) or stopped():
             raise Stopped
+        if op.zipped:
+            failed = zip_volumes(temp, progress, stopped, note)
+            if left is not None:
+                left += failed
         if not op.spread:
             os.rename(temp, op.dst)
             return [op.dst]
@@ -458,6 +528,9 @@ class Worker(QObject):
     def _progress(self, size):
         self.size += size
 
+    def _zipping(self, name):
+        self.current = 'zip にまとめています: ' + name
+
     def _run(self):
         for op in self.ops:
             if self.stop:
@@ -467,8 +540,10 @@ class Worker(QObject):
             try:
                 made = make_folder(op.dst if op.spread else os.path.dirname(op.dst))
                 if op.how == 'extract':
+                    left = []
                     self.done += [Op(op.src, d, 'extract', 'images' if op.spread else op.kind)
-                                  for d in unpack(op, self._progress, lambda: self.stop)]
+                                  for d in unpack(op, self._progress, lambda: self.stop, self._zipping, left)]
+                    self.errors += ['%s\n  入れましたが、zip にはまとめず、フォルダのままにしました。(%s)' % x for x in left]
                     self.extracted.append(op.src)
                 else:
                     transfer(op.src, op.dst, op.how == 'move', self._progress, lambda: self.stop)
@@ -484,6 +559,8 @@ class Worker(QObject):
             except Exception as e:
                 remove_empty(made)
                 busy = isinstance(e, PermissionError)
+                if op.how == 'extract':
+                    unzip.record_failure(op.src, '%s (%s)' % (e, type(e).__name__), op.dst)
                 self.errors.append('%s\n  %s' % (self.current, '使用中か、書き込めない場所です。' if busy else e))
         self.finished.emit()
 
@@ -493,7 +570,7 @@ def run(parent, ops, title='本を追加しています'):
     total = 0
     for op in ops:
         try:
-            total += op.size if op.how == 'extract' else sum(s for _, s in contents(op.src)[0])
+            total += op.size * (3 if op.zipped else 1) if op.how == 'extract' else sum(s for _, s in contents(op.src)[0])
         except OSError:
             pass            # 理由は動かすときに出る
     worker = Worker(ops)
@@ -541,6 +618,7 @@ class Looker(QObject):
                 info = unzip.inspect(p, lambda: self.stop)
             except (unzip.ExtractError, OSError) as e:
                 info = str(e)
+                unzip.record_failure(p, info)
             try:
                 if info is not None:
                     self.found.emit(p, info)
@@ -554,7 +632,7 @@ EXTRACT = (('解凍せずに、書庫のまま入れる', 'none'), ('何巻も�
 class AddDialog(QDialog):
     """何をどこへ、どんな名前で入れるかの確認。"""
 
-    def __init__(self, parent, pages, page, paths, kinds, found, books, mode, skipped=0, extract='many', start=0):
+    def __init__(self, parent, pages, page, paths, kinds, found, books, mode, skipped=0, extract='many', start=0, zipped=False):
         super().__init__(parent)
         self.pages, self.page, self.paths, self.kinds, self.books = pages, page, paths, kinds, books
         self.archives = [p for p in paths if kinds[p] == 'file' and unzip.can_extract(p)]
@@ -593,6 +671,11 @@ class AddDialog(QDialog):
         row.addWidget(self.extract_label)
         row.addWidget(self.extract, 1)
         layout.addLayout(row)
+        self.zipped = QCheckBox('解凍した巻を、1冊ずつ zip にまとめる')
+        self.zipped.setToolTip('何巻も入った書庫を解凍してできた画像フォルダを、「第01巻.zip」のように無圧縮でまとめます。画質は変わりません。\n'
+                               'もともと1巻ずつ書庫になっているものは、そのまま入れます。「設定」の「表示と操作」でも変えられます')
+        self.zipped.setChecked(zipped)
+        layout.addWidget(self.zipped)
         self.extract.setVisible(bool(self.archives))
         self.extract_label.setVisible(bool(self.archives))
 
@@ -617,6 +700,12 @@ class AddDialog(QDialog):
         self.names, inner = {}, QWidget()
         self.name_form = QFormLayout(inner)
         self.name_form.setContentsMargins(0, 0, 0, 0)
+        self.works = {}         # 作品が何種類かあるときの、作品フォルダの名前
+        for work in sorted(works) if not self.one_work else ():
+            self.works[work] = QLineEdit(work)
+            self.works[work].setToolTip('この作品フォルダに入れるもの:\n' + '\n'.join(
+                os.path.basename(p) for p in paths if kinds[p] in ('file', 'images') and work_name(p) == work))
+            self.name_form.addRow('作品フォルダの名前:', self.works[work])
         for p in paths:
             if os.path.isdir(p) or p in self.archives:
                 self.names[p] = QLineEdit(item_name(p))
@@ -643,10 +732,10 @@ class AddDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         (self.register if not found and not self.register.isHidden() else self.copy if mode == 'copy' else self.move).setChecked(True)
-        for signal in (self.combo.currentIndexChanged, self.extract.currentIndexChanged, self.name.textChanged,
+        for signal in (self.combo.currentIndexChanged, self.extract.currentIndexChanged, self.zipped.toggled, self.name.textChanged,
                        self.make_child.toggled, self.child.textChanged,
                        self.move.toggled, self.copy.toggled, self.register.toggled,
-                       *(e.textChanged for e in self.names.values())):
+                       *(e.textChanged for e in [*self.names.values(), *self.works.values()])):
             signal.connect(self._update)
         self.looker = Looker(self.archives)
         self.looker.found.connect(self._looked)
@@ -678,7 +767,8 @@ class AddDialog(QDialog):
     def plan(self):
         return targets(self.paths, self.kinds, self.choice, self.page, self.mode, self.name.text() if self.one_work else '',
                        {p: e.text() for p, e in self.names.items() if not e.isHidden()},
-                       {p: self.infos[p] for p in self.unpacking()}, self.child_name())
+                       {p: self.infos[p] for p in self.unpacking()}, self.child_name(), self.zipped.isChecked(), self.books,
+                       {work: e.text() for work, e in self.works.items()})
 
     def can_child(self):
         return bool(self.choice and self.choice.shelf and self.mode != 'register')
@@ -732,6 +822,8 @@ class AddDialog(QDialog):
             return 'この場所は、1冊の本(画像フォルダ)の中です。'
         if self.choice.new and self.one_work and not clean_name(self.name.text()):
             return '作品フォルダの名前を入れてください。'
+        if self.choice.new and not all(clean_name(e.text()) for e in self.works.values()):
+            return '作品フォルダの名前を入れてください。'
         if self.can_child() and self.make_child.isChecked() and not clean_name(split_tag(self.child.text())[1]):
             return '作る子棚の名前を入れてください。'
         for p, edit in self.names.items():
@@ -750,6 +842,7 @@ class AddDialog(QDialog):
         register, unpacking = self.mode == 'register', self.unpacking()
         for w in (self.combo, self.browse, self.extract):
             w.setEnabled(not register)
+        self.zipped.setVisible(any(isinstance(self.infos.get(p), dict) and self.infos[p]['many'] for p in unpacking))
         new = bool(self.choice and self.choice.new and not register)
         self.form.setRowVisible(self.name, new and self.one_work)
         self.form.setRowVisible(self.reading, bool(self.new_work()))
@@ -763,10 +856,13 @@ class AddDialog(QDialog):
         spread = set()
         if self.choice and not register:
             infos = {p: self.infos[p] for p in unpacking if isinstance(self.infos.get(p), dict)}
-            spread = {o.src for o in targets(list(infos), self.kinds, self.choice, self.page, infos=infos, child=self.child_name()) if o.spread}
+            spread = {o.src for o in targets(list(infos), self.kinds, self.choice, self.page, infos=infos, child=self.child_name(),
+                                             zipped=self.zipped.isChecked(), books=self.books) if o.spread}
         for p, edit in self.names.items():      # 作品フォルダへ直接並べる書庫では、フォルダができないので名前は要らない
             self.name_form.setRowVisible(edit, not register and (os.path.isdir(p) or p in unpacking) and p not in spread)
-        rows = sum(not e.isHidden() for e in self.names.values())
+        for edit in self.works.values():
+            self.name_form.setRowVisible(edit, new)
+        rows = sum(not e.isHidden() for e in [*self.names.values(), *self.works.values()])
         self.scroll.setVisible(rows > 0)
         self.scroll.setFixedHeight(min(rows, 5) * 40)
         self.ok.setText({'register': '登録する', 'copy': 'コピーする', 'move': '移動する'}[self.mode] if not unpacking or
@@ -781,11 +877,18 @@ class AddDialog(QDialog):
                 if o.how == 'extract' and o.kind == 'folder':
                     notes.append('解凍すると%d個に分かれます: %s' % (len(o.tops), '、'.join(o.tops[:3]) + (
                         ' など' if len(o.tops) > 3 else '')))
+            if self.zipped.isChecked() and any(o.how == 'extract' and o.kind == 'folder' and not o.zipped for o in ops):
+                notes.append('※ 入れる場所の中に別の作品のフォルダもあり、zip にすると棚が1つにまとまってしまうので、フォルダのまま入れます。')
             if unpacking:
                 notes.append('解凍し終えたら、元の書庫はごみ箱へ移します。' if self.mode == 'move' else '元の書庫はそのまま残します。')
-            have = twins(self.paths, self.choice, self.books)
+            have = twins(self.paths, self.choice, self.books, {p: self.infos[p] for p in unpacking})
             if have:
-                notes.append('※ 同じ巻がすでに棚にあります: ' + '、'.join(have[:3]) + (' など' if len(have) > 3 else ''))
+                notes.append('※ 同じ巻がすでに棚にあります: ' + '、'.join(have[:3]) + (' など%d冊' % len(have) if len(have) > 3 else '') +
+                             '\n　 入れた後に、画面の上の「重複」で見比べて、いらないほうをまとめてごみ箱へ移せます。')
+            if not self.child_name() and self.choice.names and any(
+                    o.how == 'extract' and o.kind == 'folder' and not o.spread and taken(os.path.dirname(o.dst), self.infos[o.src], o.zipped) for o in ops) \
+                    and not self.page['single']:
+                notes.append('※ 同じ名前の巻があるので、上書きしないように、別のフォルダに入れます。棚では、ほかの巻と一緒に並びます。')
         self.note.setText(bad or '\n'.join(notes))
         self.note.setStyleSheet('color: #ff9d7a' if bad and not bad.startswith('書庫の中を') else '')
         self.ok.setEnabled(not bad)
