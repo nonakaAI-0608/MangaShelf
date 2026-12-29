@@ -3,6 +3,7 @@ import copy
 import ctypes
 import datetime
 import faulthandler
+import functools
 import os
 import re
 import subprocess
@@ -30,10 +31,11 @@ from drop_guide import DropGuide
 from index_bar import IndexButton, IndexList
 from settings_dialog import Settings, SettingsDialog, ask_text, confirm
 from shelf_view import ALL_LINES, ShelfView
+from tasks import TaskBar
 from viewer import Follower, find_neeview, find_shown, launch, shown_book
 
 APP_NAME = '漫画本棚'
-VERSION = '0.17.0'
+VERSION = '0.18.0'
 MAX_LINES = 10      # 段数スライダーの上限。その1つ右が「すべて」
 BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
@@ -134,12 +136,13 @@ class Scanner(QObject):
         self.store = store
         self.stop = False
         self.thread = None
+        self.untold = False     # 確認した結果が、まだ一覧に反映されていないか
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
 
     def start(self, pages, hide, known, split=False):
-        self.stop = False
+        self.stop, self.untold = False, True
         self.thread = threading.Thread(target=self._run, args=(copy.deepcopy(pages), hide, known, split), daemon=True)
         self.thread.start()
 
@@ -172,6 +175,14 @@ class TabBar(QTabBar):
                 button.setArrowType(Qt.NoArrow)
                 button.setText('◀' if left else '▶')
                 button.setToolTip('隠れている%sの本棚のタブを表示' % ('左' if left else '右'))
+
+
+def settled(method):
+    """圧縮・解凍などの作業が残っている間は始めない操作。作業中の本や、入れる先の棚が変わってしまうため。"""
+    @functools.wraps(method)
+    def start(self, *args, **more):
+        return None if self.hold_back() else method(self, *args, **more)
+    return start
 
 
 class MainWindow(QMainWindow):
@@ -221,7 +232,9 @@ class MainWindow(QMainWindow):
         self.guessed.connect(self._guessed)
         self.placing = {}           # 追加した本を出す棚 {path: [本棚の番号, names, 出し終えた本の path]}
         self.reading_for = {}       # 新しく作った作品の読み {追加した path: 読み}。走査で棚が決まったら付ける
-        self.packing = False        # zip にまとめている間は走査しない
+        self.packing = False        # 名前を変えている間は走査しない
+        self.leaving = False        # 作業を中止して、閉じるところか
+        self.reveal_spot = None     # 追加を頼んだときに見ていたところ。動いていなければ、追加した本を見せる
         self.added = None           # 最後に追加した内容。元に戻すときに使う
         self.revealing = None       # 追加した本。次の走査が終わったら見えるところまで動かす
         self.to_root = False        # 落とすと、棚ではなく登録したフォルダへ入れる位置 (左半分) か
@@ -360,7 +373,7 @@ class MainWindow(QMainWindow):
         reload_button.clicked.connect(self.rescan)
         top.addWidget(reload_button)
         settings_button = QPushButton('設定')
-        settings_button.clicked.connect(self.show_settings)
+        settings_button.clicked.connect(lambda: self.show_settings())
         top.addWidget(settings_button)
 
         empty = QWidget(objectName='empty')
@@ -369,7 +382,7 @@ class MainWindow(QMainWindow):
         self.empty_text = QLabel(alignment=Qt.AlignCenter)
         box.addWidget(self.empty_text)
         self.empty_button = QPushButton('フォルダを選ぶ', objectName='primary')
-        self.empty_button.clicked.connect(self.add_folder)
+        self.empty_button.clicked.connect(lambda: self.add_folder())
         box.addWidget(self.empty_button, alignment=Qt.AlignCenter)
         box.addStretch()
         self.stack = QStackedWidget()
@@ -388,7 +401,7 @@ class MainWindow(QMainWindow):
         self.failed_button.clicked.connect(self.show_failed)
         self.failed_button.hide()
         self.undo_button = QToolButton(text='追加を元に戻す')
-        self.undo_button.clicked.connect(self.undo_add)
+        self.undo_button.clicked.connect(lambda: self.undo_add())
         self.undo_button.hide()
         bottom.addWidget(self.message, 1)
         bottom.addWidget(self.undo_button)
@@ -415,6 +428,7 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.undated_button)
         bottom.addWidget(self.failed_button)
 
+        self.tasks = TaskBar(lambda: self.scanner.untold or self.rescan_wanted, lambda: self.view.drag is not None, self._work_changed)
         self.news_bar = QWidget(objectName='news')
         self.news_bar.setAttribute(Qt.WA_StyledBackground)
         line = QHBoxLayout(self.news_bar)
@@ -455,6 +469,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.news_bar)
         layout.addWidget(self.news_mark)
         layout.addWidget(self.stack, 1)
+        layout.addWidget(self.tasks)
         layout.addWidget(status)
         self.setCentralWidget(body)
         self.guide = DropGuide(body)
@@ -1124,8 +1139,10 @@ class MainWindow(QMainWindow):
     def rescan(self):
         if not self.books and not any(p['roots'] or p['works'] for p in self.settings['pages']):
             return
-        if self.scanner.running() or self.packing:
+        if self.scanner.running() or self.packing or self.tasks.running():
             self.rescan_wanted = True
+            if self.tasks.running():
+                self.message.setText('圧縮・解凍などの作業が終わったら、フォルダを確認します')
             return
         # 起動後の最初の1回だけは、すべてのフォルダの中まで確認する
         known = {b.path: b.mtime for b in self.books if b.kind == 'folder'} if self.scanned else {}
@@ -1149,6 +1166,7 @@ class MainWindow(QMainWindow):
 
     def _scan_done(self, books, pairs):
         self.scanner.thread.join()
+        self.scanner.untold = False
         if books is None:
             self._update_status()
             self.message.setText('フォルダの確認中に問題が起きました。詳細は data フォルダの error.log にあります。')
@@ -1164,10 +1182,11 @@ class MainWindow(QMainWindow):
                     self.store.save_cover(b)
             self.pairs = pairs
             self.scanned = True
+            still = self.reveal_spot is not None and self.reveal_spot == self._spot()
             self._place_added(books)
             self._date_added(books, {b.path for b in books} - old.keys())
             self._set_books(books)
-            self._reveal_added()
+            self._reveal_added(still)
             self.inside_jobs.set_books([b for b in books if self.store.needs_look(b)])
             hidden = sum(p[3] == self._page()['id'] for p in pairs)
             if hidden and self.batch_done >= self.batch_total:
@@ -1628,6 +1647,7 @@ class MainWindow(QMainWindow):
         self.settings.update(children=children)
         return child['id']
 
+    @settled
     def _make_child(self, shelf):
         from move_dialog import ask_shelf_name
         names = ask_shelf_name(self, '子棚', shelf.names[:1])
@@ -1643,6 +1663,7 @@ class MainWindow(QMainWindow):
         return bool(book.folder) and is_under(folder, book.folder) and \
             os.path.normcase(folder) not in map(os.path.normcase, done)
 
+    @settled
     def _folder_to_child(self, book, folder):
         key, name = folder_place(book, self.settings['children'])[0], split_tag(os.path.basename(folder))[1]
         child_id = self._add_child(key, name, folder, None if key == book.series_key else book.series_key)
@@ -1662,6 +1683,7 @@ class MainWindow(QMainWindow):
         self.settings.update(children={k: w for k, w in children.items() if w['shelves']})
         self._show_page()
 
+    @settled
     def _rename_child(self, shelf):
         from move_dialog import ask_shelf_name
         names = ask_shelf_name(self, '子棚', shelf.names[:1], shelf.name)
@@ -1673,6 +1695,7 @@ class MainWindow(QMainWindow):
             return
         self._edit_child(shelf, lambda shelves, child: child.update(name=name))
 
+    @settled
     def _remove_child(self, shelf):
         count = len(self._full(shelf).books)
         if count and not confirm(self, '「%s」の棚をなくしますか?\n中の %d冊は、実際のフォルダの棚へ戻ります。'
@@ -1742,6 +1765,7 @@ class MainWindow(QMainWindow):
                 names = None
         self.store.set_move(book, names)
 
+    @settled
     def _drop_books(self, moved, shelf, before, after):
         """長押しで動かした本を落とした。before, after: 落とした位置の次と前の、動かしていない本。見出しに落としたら両方 None"""
         homes = {b.path: s for s in self.shelves for b in s.books}
@@ -1773,6 +1797,7 @@ class MainWindow(QMainWindow):
         self.message.setText('「%s」へ移しました: %s  (ファイルは動いていません)' % (
             where, books[0].title if len(books) == 1 else '%d冊' % len(books)))
 
+    @settled
     def _choose_shelf(self, books):
         from move_dialog import MoveDialog
         homes = [next(s for s in self.shelves if b in s.books) for b in books]
@@ -1791,6 +1816,7 @@ class MainWindow(QMainWindow):
         dialog.deleteLater()
 
     # ---- 棚をほかの棚の中へ入れる ----
+    @settled
     def _put_inside(self, shelf):
         """棚をまるごと、ほかの棚の子棚 (同人誌モードでは孫棚も) にする。ファイルは動かさない。"""
         from move_dialog import MoveDialog
@@ -1814,6 +1840,7 @@ class MainWindow(QMainWindow):
         self.view.reveal_shelf(new)
         self.message.setText('「%s」を「%s」の子棚にしました (ファイルは動いていません)' % (shelf.name, target.name))
 
+    @settled
     def _change_parent(self, shelf, above):
         """同人誌モードの棚の親を変える。above: 新しい親の names。空なら親棚にする。"""
         page_id, old = self._page()['id'], [list(n) for n in shelf.names]
@@ -1833,6 +1860,7 @@ class MainWindow(QMainWindow):
         self.message.setText('「%s」%s (ファイルは動いていません)' % (
             shelf.name, 'を「%s」の中へ入れました' % ' › '.join(n[1] for n in above) if above else 'を親棚にしました'))
 
+    @settled
     def _take_out(self, shelf):
         """子棚にした作品を、独立した棚へ戻す。"""
         key, child_id = shelf.names[0][0], shelf.names[1][0]
@@ -1873,6 +1901,7 @@ class MainWindow(QMainWindow):
         self.view.collapsed = {swap(k) for k in self.view.collapsed}
         self._show_page()
 
+    @settled
     def _restore_books(self, books):
         for b in books:
             self._move_book(b, None)
@@ -1896,6 +1925,7 @@ class MainWindow(QMainWindow):
     def _is_made(self, shelf):
         return [self._page()['id'], [list(n) for n in shelf.names]] in self.settings['made']
 
+    @settled
     def _make_shelf(self, kind, above):
         from move_dialog import ask_shelf_name
         names = ask_shelf_name(self, kind, above)
@@ -1905,6 +1935,7 @@ class MainWindow(QMainWindow):
             key = shelf_key(self._page()['id'], names)[0]
             self.view.reveal_shelf(key)
 
+    @settled
     def _rename_shelf(self, shelf):
         from move_dialog import ask_shelf_name
         old = [list(n) for n in shelf.names]
@@ -1954,6 +1985,7 @@ class MainWindow(QMainWindow):
                     found.setdefault(level_keys(page['id'], real)[at], list(real[at]))
         return found
 
+    @settled
     def _reset_name(self, shelf):
         """フォルダの名前どおりに戻す。まとめた棚は、また分かれる。"""
         found, old = self._folder_names_of(shelf), [list(n) for n in shelf.names]
@@ -1964,6 +1996,7 @@ class MainWindow(QMainWindow):
                                       if k not in found or len(v) > 2})
         self._show_page()
 
+    @settled
     def _remove_shelf(self, shelf):
         books = [b for s in self._family(shelf) for b in s.books if b.path in self.store.moves]
         if books and not confirm(self, '「%s」の棚をなくしますか?\n移してあった %d冊は、実際のフォルダの棚へ戻ります。'
@@ -2122,6 +2155,7 @@ class MainWindow(QMainWindow):
         return list(dict.fromkeys(next((f for f in folders if b.path == f or is_under(b.path, f)), place(b))
                                   for s in family for b in s.books))
 
+    @settled
     def _move_shelf(self, shelf, page_id):
         """表示する本棚だけを変える。ファイルは動かさない。"""
         places, source = self._places(shelf), self._page()['id']
@@ -2171,6 +2205,7 @@ class MainWindow(QMainWindow):
         self.settings.update(pages=pages)
         self.rescan()
 
+    @settled
     def _exclude(self, places, name, parent=None):
         if confirm(parent or self, '「%s」を棚に出さないようにしますか?\nファイルは消えません。'
                          '「設定」の「表示しないサブフォルダ・本」から外すと戻ります。' % name, '表示しない'):
@@ -2219,16 +2254,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(buttons)
         dialog.exec()
 
+    @settled
     def add_folder(self):
         path = QFileDialog.getExistingDirectory(self, '漫画フォルダを選ぶ')
         if path:
             self._add_roots([path])
 
+    @settled
     def _add_roots(self, paths):
         new = [p for p in map(os.path.normpath, paths) if p not in self._page()['roots']]
         if new:
             self._edit_page(lambda page: page['roots'].extend(new))
 
+    @settled
     def show_settings(self):
         dialog = SettingsDialog(self.settings, self._page()['id'], self)
         if not dialog.exec():
@@ -2344,13 +2382,16 @@ class MainWindow(QMainWindow):
                                {p: kinds[p] for p in good}, self.settings['renames'], self.settings['children'], moved)
         start = adding.root_choice(found, page, next((os.path.dirname(b.file) for b in shelf.books), '') if shelf else '',
                                    all(kinds[p] == 'file' for p in good)) if to_root else 0
+        homes = {b.path: s.key for s in self._build_shelves(page) for b in s.books}
         dialog = adding.AddDialog(self, pages, page, good, kinds, found, self.books, self.settings['add_mode'],
-                                  len(paths) - len(good), self.settings['extract_mode'], start or 0, self.settings['zip_added'])
+                                  len(paths) - len(good), self.settings['extract_mode'], start or 0, self.settings['zip_added'], homes)
         ok, mode = dialog.exec(), dialog.mode
         dialog.deleteLater()
         if not ok:
             return
         if mode == 'register':
+            if self.hold_back():
+                return
             self._edit_page(lambda p: p['roots'].extend(x for x in good if x not in p['roots']), page['id'])
             return
         self.settings.update(add_mode=mode)
@@ -2362,36 +2403,35 @@ class MainWindow(QMainWindow):
         if bad:
             QMessageBox.information(self, '本を追加', bad)
             return
-        worker = adding.run(self, ops)
-        made = None
-        if child and worker.done and not page['single']:
-            # 作ったフォルダと子棚を結び付ける。後からこのフォルダに増えた本も入る
-            folder = os.path.join(folder, adding.clean_name(child))
-            old = {c['id'] for w in self.settings['children'].values() for c in w['shelves']}
-            child_id, names = self._add_child(above[0][0], split_tag(child)[1], folder), None
-            made = above[0][0], child_id, folder, child_id not in old
-        elif child and names:
-            names = names + [list(split_tag(child))]
-        if names:
-            for op in worker.done:
-                self.placing[op.dst] = [page['id'], adding.shown_names(page, names, op.dst, op.kind), set()]
-        if reading and worker.done:
-            self.reading_for[worker.done[0].dst] = reading
-        self._finish_add(worker, page, worker.extracted if mode == 'move' else [])
-        if made:
-            self.added['child'] = made
+        spot = self._spot()
 
-    def _finish_add(self, worker, page, archives):
-        """追加や解凍の後片付け。archives: 解凍し終えたので、ごみ箱へ移す書庫"""
-        import trash
-        binned = set()
-        for path in archives:
-            bad = trash.bin_problem(path, os.path.getsize(path))
-            if bad or not trash.move(path):
-                worker.errors.append('%s\n  解凍はできましたが、元の書庫は残しました。%s' % (
-                    os.path.basename(path), bad or '使用中のため、ごみ箱へ移せませんでした。'))
-            else:
-                binned.add(path)
+        def check(ops):         # 順番を待っている間に変わっていないか
+            bad = adding.problem(ops, self.settings['pages'], self.books)
+            return ([], [bad]) if bad else (ops, [])
+
+        def ended(worker):
+            made, where, shown = None, folder, names
+            if child and worker.done and not page['single']:
+                # 作ったフォルダと子棚を結び付ける。後からこのフォルダに増えた本も入る
+                where = os.path.join(folder, adding.clean_name(child))
+                old = {c['id'] for w in self.settings['children'].values() for c in w['shelves']}
+                child_id, shown = self._add_child(above[0][0], split_tag(child)[1], where), None
+                made = above[0][0], child_id, where, child_id not in old
+            elif child and names:
+                shown = names + [list(split_tag(child))]
+            if shown:
+                for op in worker.done:
+                    self.placing[op.dst] = [page['id'], adding.shown_names(page, shown, op.dst, op.kind), set()]
+            if reading and worker.done:
+                self.reading_for[worker.done[0].dst] = reading
+            self._finish_add(worker, page, spot)
+            if made:
+                self.added['child'] = made
+        self.tasks.add(adding.AddTask(ops, check, ended, mode == 'move'))
+
+    def _finish_add(self, worker, page, spot):
+        """追加や解凍の後片付け。spot: 頼んだときに見ていたところ"""
+        binned, still = worker.binned, spot == self._spot()
         if worker.done:
             self.added = {'ops': worker.done, 'made': worker.made, 'page': page['id'], 'binned': binned}
             self.revealing = worker.done[0].dst
@@ -2401,8 +2441,36 @@ class MainWindow(QMainWindow):
         gone = {b.path for b in self.books if b.file in binned}
         if gone:
             self.forget_books(gone)
-        self._tell_errors(worker)
+        self.reveal_spot = self._spot() if still else None
+        if worker.errors:
+            self.tasks.tell('%s。うまくいかなかったものがあります。' % (
+                '%d件を入れました' % len(worker.done) if worker.done else '本を入れられませんでした'), worker.errors)
+        self._after_work()
+
+    def _after_work(self):
+        self.rescan_wanted = False
         self.rescan()
+
+    def hold_back(self, parent=None):
+        """圧縮・解凍などの作業が残っていれば、待つように伝えて True を返す。"""
+        if not self.tasks.busy():
+            return False
+        QMessageBox.information(parent or self, '作業中です', '圧縮・解凍などの作業をしているところです。\n'
+                                '本の削除・移動・名前の変更と、棚や設定の変更は、終わってからお試しください。\n\n'
+                                '急ぐときは、本棚の画面の下で作業を中止できます。')
+        return True
+
+    def _work_changed(self):
+        """作業の合間に呼ばれる。中止して閉じるところなら、片付けと記録が済んでから閉じる。"""
+        if self.rescan_wanted and not (self.tasks.running() or self.scanner.untold or self.packing):
+            self._after_work()
+        if self.leaving and not self.tasks.busy():
+            self.tasks.timer.start()        # フォルダの確認が終わるのを待つ
+            if self.tasks.calm() and not self.scanner.untold and not self.rescan_wanted:
+                self.tasks.timer.stop()
+                if self.tasks.details:
+                    self.tasks.show_details()
+                self.close()
 
     def _can_extract(self, book):
         from extract import can_extract
@@ -2435,17 +2503,32 @@ class MainWindow(QMainWindow):
         if not ok:
             return
         self.view.clear_selection()
-        worker = self._unpack(books, dialog.ops, dialog.trash.isChecked())
-        left = len(dialog.ops) - len(worker.extracted)
-        QMessageBox.information(self, 'まとめて解凍', '%d冊の書庫を解凍しました。%s' % (
-            len(worker.extracted), '\n残りの%d冊はそのままです。' % left if left else ''))
+        self._unpack(books, dialog.ops, dialog.trash.isChecked(), True)
 
-    def _unpack(self, books, ops, to_trash):
-        """棚の書庫を解凍し、記録を引き継ぐ。books: {書庫の path: 本}"""
+    def _unpack(self, books, ops, to_trash, many=False):
+        """棚の書庫を解凍し、記録を引き継ぐ。books: {書庫の path: 本} / many: 終わったら冊数を出す"""
         import add_books as adding
         self.settings.update(extract_trash=to_trash)
+        spot = self._spot()
+
+        def check(ops):         # 順番を待っている間に変わっていないか
+            ready, errors, used = [], [], {}
+            for op in ops:
+                try:
+                    bad = adding.extract_clash(op, used)[0] if os.path.exists(op.src) else '書庫が見つかりません。前の作業で変わった本です'
+                except OSError as e:
+                    bad = str(e)
+                if bad:
+                    errors.append('%s\n  %s' % (os.path.basename(op.src), bad))
+                else:
+                    ready.append(op)
+                    used.update(adding.made_by(op))
+            return ready, errors
+        self.tasks.add(adding.AddTask(ops, check, lambda worker: self._unpacked(books, worker, spot, len(ops) if many else 0), to_trash))
+
+    def _unpacked(self, books, worker, spot, asked):
+        import add_books as adding
         pages = {p['id']: p for p in self.settings['pages']}
-        worker = adding.run(self, ops, '書庫を解凍しています')
         for done in worker.done:
             book = books[done.src]
             page = pages[book.page]
@@ -2458,8 +2541,10 @@ class MainWindow(QMainWindow):
             elif not page['single'] and book.path in self.store.places and book.kind != 'part':
                 key, child = self.store.places[book.path]
                 self.placing[done.dst] = [page['id'], [[key, '']] + ([[child, '']] if child else []), set()]
-        self._finish_add(worker, pages[next(iter(books.values())).page], worker.extracted if to_trash else [])
-        return worker
+        self._finish_add(worker, pages[next(iter(books.values())).page], spot)
+        if asked:
+            left = asked - len(worker.extracted)
+            self.tasks.tell('%d冊の書庫を解凍しました。%s' % (len(worker.extracted), '残りの%d冊はそのままです。' % left if left else ''))
 
     def _homes(self):
         """{本の path: 並んでいる棚の key}"""
@@ -2482,9 +2567,12 @@ class MainWindow(QMainWindow):
         if self.added and any(p == op.dst or is_under(p, op.dst) for p in swapped for op in self.added['ops']):
             self.added = None           # 追加した後で変えた本は、元の場所へ戻せない
             self.undo_button.hide()
-        self.view.clear_selection()
+        self.view.selected = [swapped[p].path if p in swapped else p for p in self.view.selected]
+        if self.reading in swapped:
+            self.reading = swapped[self.reading].path
         self._set_books([swapped.get(b.path, b) for b in self.books if b.path in swapped or b.path not in new])
 
+    @settled
     def _lift(self, shelf, rename=False):
         """ほかの巻より深いフォルダにある本を同じ場所へ取り出し、名前をそろえる。rename: 名前をそろえるのが目的"""
         import lift
@@ -2569,6 +2657,7 @@ class MainWindow(QMainWindow):
                         swapped[book.path] = self.store.replaced(book, path, title=split_tag(name)[1])
                     except (OSError, lift.LiftError) as e:
                         failed.append('%s\n    %s' % (book.title, e))
+            self.view.clear_selection()
             self._swap_books(swapped)
         finally:
             box.close()
@@ -2578,6 +2667,7 @@ class MainWindow(QMainWindow):
             self.rescan_wanted = False
         return swapped, failed
 
+    @settled
     def _rename_many(self, books=None):
         """開いている本棚の本の名前を、まとめて書式にそろえる。books: 対象の本。None なら本棚の全部"""
         import rename_many
@@ -2627,6 +2717,7 @@ class MainWindow(QMainWindow):
             if box.clickedButton() is not go:
                 return
         self.packing = True
+        single = {p['id'] for p in self.settings['pages'] if p['single']}
         try:
             look = QProgressDialog('フォルダの中を確かめています…', '中止', 0, len(books), self)
             look.setWindowTitle('zip にまとめる')
@@ -2636,31 +2727,36 @@ class MainWindow(QMainWindow):
             def note(done):
                 look.setValue(done)
                 return not look.wasCanceled()
-            found = pack.plan(books, self.books, note, {p['id'] for p in self.settings['pages'] if p['single']})
+            found = pack.plan(books, self.books, note, single)
             look.close()
             look.deleteLater()
-            if found is None or not pack.ask(self, *found):
-                return
-            homes, shown = self._homes(), {b.path for b in self.books}
-            swapped = {}
-
-            def finished(book, path):
-                self._rename_in_settings(homes, book.path, path)
-                swapped[book.path] = self.store.replaced(book, path, 'archive', shown=path in shown)
-            made, failed = pack.run(self, found[0], finished)
-            self._swap_books(swapped)
         finally:
             self.packing = False
-            self.rescan_wanted = False
-        self.rescan()
-        text = '%d冊を zip にまとめました。' % len(made)
-        if len(made) < len(found[0]) and not failed:
-            text += '残りの%d冊はそのままです。' % (len(found[0]) - len(made))
-        if failed:
-            QMessageBox.warning(self, 'zip にまとめる', text + '\n\nうまくいかなかった本:\n' + pack.reasons(failed))
-        else:
-            QMessageBox.information(self, 'zip にまとめる', text + (
-                '\n元のフォルダはごみ箱にあります。zip が開けることを確かめてから、ごみ箱を空にしてください。' if made else ''))
+            if self.rescan_wanted and not self.tasks.running():
+                self._after_work()
+        if found is None or not pack.ask(self, *found):
+            return
+        homes, shown = {}, set()
+
+        def current():
+            homes.update(self._homes())
+            shown.update(b.path for b in self.books)
+            return list(self.books), single
+
+        def finished(book, path):
+            self._rename_in_settings(homes, book.path, path)
+            self._swap_books({book.path: self.store.replaced(book, path, 'archive', shown=path in shown)})
+
+        def ended(task):
+            text, left = '%d冊を zip にまとめました。' % len(task.made), task.count - len(task.made) - len(task.failed)
+            if left > 0:
+                text += '残りの%d冊はそのままです。' % left
+            if task.made:
+                text += '元のフォルダはごみ箱にあります。zip が開けることを確かめてから、ごみ箱を空にしてください。'
+            self.tasks.tell(text, [pack.reasons([x]) for x in task.failed])
+            self._after_work()
+        self.view.clear_selection()
+        self.tasks.add(pack.PackTask(found[0], current, finished, ended))
 
     def _tell_errors(self, worker):
         if worker.errors:
@@ -2700,15 +2796,21 @@ class MainWindow(QMainWindow):
                 for path, date in found.items():
                     self.store.set_date(path, date)
 
-    def _reveal_added(self):
-        """追加した本を選んだ状態にして見せる。"""
+    def _spot(self):
+        """今見ているところ。"""
+        return self.settings['page'], self.view.verticalScrollBar().value(), self.search.text(), tuple(self.view.selected)
+
+    def _reveal_added(self, still=True):
+        """追加した本を選んだ状態にして見せる。still: 頼んだときから、見ているところが変わっていないか"""
         book = next((b for b in self.books if self.revealing and (
             b.path == self.revealing or is_under(b.path, self.revealing))), None)
         if book is None:
             return
-        self.revealing = None
+        self.revealing = self.reveal_spot = None
         shelf = next((s for s in self.shelves if book in s.books), None)
-        if shelf:
+        if not still:           # ほかの棚を見ているところなら、画面は動かさない
+            self.message.setText('追加しました: ' + book.title)
+        elif shelf:
             self.view.reveal_shelf(shelf.key)
             self.view.select_book(book.path)
             self.message.setText('追加しました: ' + book.title)
@@ -2726,6 +2828,7 @@ class MainWindow(QMainWindow):
             children[key]['shelves'].remove(child)
         self.settings.update(children={k: w for k, w in children.items() if w['shelves']})
 
+    @settled
     def undo_add(self):
         """最後に追加した本を元へ戻す。コピーした本はごみ箱へ移す。"""
         import add_books as adding
@@ -2774,6 +2877,13 @@ class MainWindow(QMainWindow):
         self.rescan()
 
     def closeEvent(self, event):
+        if self.tasks.busy():
+            event.ignore()
+            if not self.leaving and confirm(self, '圧縮・解凍などの作業が残っています。中止して閉じますか?\n'
+                                            '途中の本は元のまま残ります。片付けが終わってから閉じます。', '中止して閉じる'):
+                self.leaving = True
+                self.tasks.cancel(True)
+            return
         g = self.normalGeometry()
         self.settings.update(cover_width=self.view.cover_w, lines=self.view.lines, spines=self.view.spines,
                              collapsed=sorted(self.view.collapsed), shelf_lines=self.view.shelf_lines,

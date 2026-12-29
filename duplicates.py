@@ -394,7 +394,7 @@ class DuplicatesWindow(QDialog):
         return super().event(event)
 
     def _check(self):
-        if self.checking or not self.isVisible() or self.isMinimized() or self.main.scanner.running():
+        if self.checking or not self.isVisible() or self.isMinimized() or self.main.scanner.running() or self.main.tasks.running():
             return
         self.checking = True
         pairs = [(row[1].path, row[2].path.rstrip(os.sep)) for row in self.pair_rows]
@@ -781,6 +781,8 @@ class DuplicatesWindow(QDialog):
 
     def _trash(self):
         import trash
+        if self.main.hold_back(self):
+            return
         chosen = self._chosen()
         items = [(book, *self._rivals(book, {b.path for b in chosen})) for book in chosen]
         if len(items) > 1:

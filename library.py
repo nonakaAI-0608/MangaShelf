@@ -173,6 +173,13 @@ def parse_volume(title, series=''):
     if issue:
         return issue[1:]
     text = unicodedata.normalize('NFKC', title).strip()
+    whole = _BUNDLE.search(text)
+    last = text[whole.end():].partition(' - ')[2] if whole else ''
+    if last:            # 「作品 v02-06 - 作品 v03」は、まとめた書庫から取り出した3巻。後ろの数字が範囲の外なら、巻数ではない
+        found = parse_volume(last, series)
+        first, end = map(int, re.findall(r'\d+', whole.group()))
+        if found[0][0] == 0 and first <= found[0][1] <= end:
+            return found
     prefix = unicodedata.normalize('NFKC', series).strip()
     if prefix and text.lower().startswith(prefix.lower()):
         text = text[len(prefix):]       # 「20世紀少年 01」の 20 を巻数にしない

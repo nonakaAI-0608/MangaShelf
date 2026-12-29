@@ -803,7 +803,7 @@ def _work():
                     if time.monotonic() - size[1] > 0.1:        # 細かく知らせると、そのぶん遅くなる
                         _reply({'progress': size[0]})
                         size[:] = 0, time.monotonic()
-                info = {'files': extract.unpack(job['path'], job['out'], progress)} if job['do'] == 'extract' else \
+                info = {'files': extract.unpack(job['path'], job['out'], progress, job.get('only', ()))} if job['do'] == 'extract' else \
                     {'why': extract.differs(job['path'], job['folder'], progress)}
             elif job.get('do') == 'inside':
                 info = {'volumes': look_inside(job['path'])}

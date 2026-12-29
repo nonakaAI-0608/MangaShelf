@@ -9,7 +9,9 @@ import shutil
 import stat
 import threading
 import time
+import unicodedata
 from collections import Counter, namedtuple
+from types import SimpleNamespace
 
 from PySide6.QtCore import QEventLoop, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -20,8 +22,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 import extract as unzip
 import trash
 import yomi
-from library import (BOOK_EXTS, FOLDER_BOOK_MIN_IMAGES, IMAGE_EXTS, MAX_DEPTH, fold, folder_names, guess_series, is_under,
-                     new_page, page_bases, parse_volume, scan, shelf_key, traced, split_folder_name, split_tag)
+from library import (BOOK_EXTS, COLOR, FOLDER_BOOK_MIN_IMAGES, IMAGE_EXTS, MAX_DEPTH, child_key, fold, folder_names, guess_series, is_bundle, is_under,
+                     new_page, page_bases, parse_volume, scan, shelf_key, traced, split_folder_name, split_issue, split_tag)
+from tasks import Task
 
 TEMP = '.追加中_'       # コピーしている間の名前。「.」で始まるものは走査で読み飛ばされる
 CHUNK = 4 * 2 ** 20
@@ -32,7 +35,8 @@ WIDE = str.maketrans('\\/:*?"<>|', '＼／：＊？”＜＞｜')
 # loose: tops のうち、フォルダに入っていないファイル
 # spread: 解凍した中身 (tops) を、dst の中へ直接並べる。そうでなければ dst というフォルダになる
 # zipped: 解凍してできた画像フォルダの巻を、1冊ずつ zip にまとめる
-Op = namedtuple('Op', 'src dst how kind spread tops size loose zipped', defaults=(False, (), 0, (), False))
+# only: 書庫の中の一部の巻だけを解凍するとき、その tops。空ならすべて
+Op = namedtuple('Op', 'src dst how kind spread tops size loose zipped only', defaults=(False, (), 0, (), False, ()))
 
 
 class Stopped(Exception):
@@ -241,7 +245,7 @@ def targets(paths, kinds, choice, page, how='move', name='', names={}, infos={},
             spread = False      # 同じ名前の巻がある。書庫の名前のフォルダに入れ、アプリの中で同じ棚に出す
         result.append(Op(p, folder if spread else os.path.join(folder, own), 'extract',
                          'folder' if info['many'] else 'images', spread, tuple(info['tops']), info['size'], tuple(info.get('loose', ())),
-                         zipped and info['many'] and not (spread and mixes(folder, page, books))))
+                         zipped and info['many'] and not (spread and mixes(folder, page, books)), tuple(info.get('only', ()))))
     return result
 
 
@@ -306,6 +310,54 @@ def twins(paths, choice, books, infos={}):
         if parse_volume(title, series)[0] in have:
             result.append(name)
     return result
+
+
+def members(path, info=None):
+    """落としたものに入っている本 [(名前, 巻数を読む題名)]。info: 何巻も入った書庫の中身"""
+    def title(name):
+        return split_tag(os.path.splitext(name)[0] if os.path.splitext(name)[1].lower() in BOOK_EXTS else name)[1]
+    if info and info['many']:
+        return [(t, title(t)) for t in info['tops'] if t not in info.get('loose', ()) or os.path.splitext(t)[1].lower() in BOOK_EXTS]
+    return [(os.path.basename(path), title(os.path.basename(path)))]
+
+
+EXTRA = re.compile(r'冊子|特典(?!付|つき)|おまけ|オマケ|番外|設定資料')      # 巻と同じ番号が付いていても、別の本
+
+
+def surplus(paths, choice, books, homes, infos={}):
+    """すでに棚にあるので、入れなくてよい巻 {path: {名前}}。まぎらわしいものは含めない (入れるほうに回す)。
+
+    homes: {本の path: 並んでいる棚の key}。ほかの子棚にある同じ番号の巻は、文庫版など別の本かもしれないので数えない
+    """
+    from duplicates import is_color
+    if not choice.names or '/' not in str(choice.names[0][0]):
+        return {}
+    key, here = choice.names[0][0], child_key(choice.names[0][0], choice.names[1][0] if len(choice.names) > 1 else '')
+
+    def volume(title, order, color):
+        issue = split_issue(title)
+        return order, issue and (fold(issue[0]), issue[2]), color
+    # 「第6部 3巻」のように部で見分けられる巻だけは、作品のどの棚にあってもよい
+    have = {volume(b.title, b.order, is_color(b)) for b in books if b.series_key == key and b.order[0] < 1 and not b.volumes
+            and not is_bundle(b) and (homes.get(b.path) == here or b.order[0] == 0.5)}
+    series = next((b.series_name for b in books if b.series_key == key), '')
+    result = {}
+    for p in paths:
+        if kind_of(p) == 'folder':
+            continue
+        for name, title in members(p, infos.get(p)):
+            order = parse_volume(title, series)[0]
+            v = volume(title, order, bool(COLOR.search(unicodedata.normalize('NFKC', os.path.basename(p) + ' ' + title))))
+            if v in have and not is_bundle(SimpleNamespace(title=title, order=order)) and not EXTRA.search(title):
+                result.setdefault(p, set()).add(name)
+    return result
+
+
+def without(info, names):
+    """書庫の中身から、入れない巻 names を除く。"""
+    left = [t for t in info['tops'] if t not in names]
+    return {**info, 'tops': left, 'loose': [t for t in info.get('loose', ()) if t in left], 'only': left,
+            'size': sum(info['sizes'][t] for t in left)}
 
 
 # ---- 動かす (画面に依存しない) ------------------------------------------
@@ -473,7 +525,7 @@ def unpack(op, progress=lambda size: None, stopped=lambda: False, note=lambda na
     done = []
     os.mkdir(temp)
     try:
-        if not unzip.extract(op.src, temp, progress, stopped) or stopped():
+        if not unzip.extract(op.src, temp, progress, stopped, op.only) or stopped():
             raise Stopped
         if op.zipped:
             failed = zip_volumes(temp, progress, stopped, note)
@@ -523,6 +575,9 @@ class Worker(QObject):
         self.size = 0
         self.done, self.made, self.errors, self.current = [], [], [], ''
         self.extracted = []     # 解凍し終えた書庫
+        self.to_bin = False     # 解凍し終えた書庫を、ごみ箱へ移すか
+        self.crowded = False    # ほかの作業の後か。ごみ箱に入っている量も見る
+        self.binned = set()     # ごみ箱へ移した書庫
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def _progress(self, size):
@@ -562,17 +617,69 @@ class Worker(QObject):
                 if op.how == 'extract':
                     unzip.record_failure(op.src, '%s (%s)' % (e, type(e).__name__), op.dst)
                 self.errors.append('%s\n  %s' % (self.current, '使用中か、書き込めない場所です。' if busy else e))
+        if self.to_bin:
+            self._bin()
         self.finished.emit()
 
+    def _bin(self):
+        """解凍し終えた書庫をごみ箱へ移す。"""
+        from pack import bin_used
+        for path in self.extracted:
+            name = os.path.basename(path)
+            self.current = '元の書庫をごみ箱へ移しています: ' + name
+            try:
+                size = os.path.getsize(path)
+                bad = trash.bin_problem(path, size) or self.crowded and trash.bin_problem(path, bin_used(path) + size) and \
+                    'ごみ箱がいっぱいになるので、ごみ箱へは移しませんでした。'
+                bad = bad or not trash.move(path) and '使用中のため、ごみ箱へ移せませんでした。'
+            except OSError as e:
+                bad = str(e)
+            if bad:
+                self.errors.append('%s\n  解凍はできましたが、元の書庫は残しました。%s' % (name, bad))
+            else:
+                self.binned.add(path)
 
-def run(parent, ops, title='本を追加しています'):
-    """進み具合を出しながら動かす。終わった Worker を返す。"""
+
+def measure(ops):
+    """進み具合の分母にする容量。"""
     total = 0
     for op in ops:
         try:
             total += op.size * (3 if op.zipped else 1) if op.how == 'extract' else sum(s for _, s in contents(op.src)[0])
         except OSError:
             pass            # 理由は動かすときに出る
+    return total
+
+
+class AddTask(Task):
+    """本棚を止めずに、本を追加・解凍する。"""
+
+    def __init__(self, ops, check, ended, to_bin=False):
+        """check(ops): 始める直前に呼び、(進めるもの, [進めない理由]) を返す / ended(worker): 終わった後に呼ぶ"""
+        super().__init__()
+        self.check, self.ended = check, ended
+        self.worker = Worker(ops)
+        self.worker.to_bin = to_bin
+
+    def prepare(self):
+        self.worker.ops, self.worker.errors = self.check(self.worker.ops)
+        self.worker.crowded = self.waited
+        return bool(self.worker.ops)
+
+    def work(self):
+        self.total = measure(self.worker.ops)
+        self.worker._run()
+
+    def tick(self):
+        self.worker.stop, self.size, self.now = self.stop, self.worker.size, self.worker.current
+
+    def finish(self):
+        self.ended(self.worker)
+
+
+def run(parent, ops, title='本を追加しています'):
+    """進み具合を出しながら動かす。終わった Worker を返す。"""
+    total = measure(ops)
     worker = Worker(ops)
     box = QProgressDialog('準備しています…', '中止', 0, 1000, parent)
     box.setWindowTitle(title)
@@ -611,29 +718,73 @@ class Looker(QObject):
         threading.Thread(target=self._run, daemon=True, args=(list(paths),)).start()
 
     def _run(self, paths):
-        for p in paths:
-            if self.stop:
-                return
-            try:
-                info = unzip.inspect(p, lambda: self.stop)
-            except (unzip.ExtractError, OSError) as e:
-                info = str(e)
-                unzip.record_failure(p, info)
-            try:
-                if info is not None:
-                    self.found.emit(p, info)
-            except RuntimeError:
-                return          # 調べている間に画面が閉じられた
+        if not paths:
+            return
+        with unzip.Talker(lambda: self.stop) as talker:
+            for p in paths:
+                if self.stop:
+                    return
+                try:
+                    info = unzip.inspect(p, talker)
+                except (unzip.ExtractError, OSError) as e:
+                    info = str(e)
+                    unzip.record_failure(p, info)
+                try:
+                    if info is not None:
+                        self.found.emit(p, info)
+                except RuntimeError:
+                    return      # 調べている間に画面が閉じられた
 
 
+class LookDialog(QDialog):
+    """書庫の中を調べながら出す確認画面。調べ終わる前に押しても、問題がなければ終わりしだい始める。"""
+    looking = False         # まだ調べているか
+    going = False           # 調べ終わるのを待って始めるか
+
+    def look(self, paths):
+        self.looker = Looker(paths)
+        self.looker.found.connect(self._looked)
+        self._update()
+
+    def accept(self):
+        if self.looking:
+            self.going = True
+            self._update()
+        else:
+            super().accept()
+
+    def done(self, result):
+        self.looker.stop, self.going = True, False
+        super().done(result)
+
+    def settle(self, bad, looking, care=False):
+        """ボタンの状態を決める。bad: 始められないか / care: 始める前に見てほしい注意があるか"""
+        self.looking = looking
+        self.ok.setEnabled(not self.going if looking else not bad)
+        if not self.going:
+            return
+        if looking:
+            self.ok.setText('調べ終わったら始めます…')
+        elif bad or care:
+            self.going = False          # 始めずに、理由を見せる
+            self._update()              # ボタンの文字を戻す
+        else:
+            self.going = False
+            QTimer.singleShot(0, lambda: self.isVisible() and self.accept())
+
+
+LOOKING = '書庫の中を調べています…'
 EXTRACT = (('解凍せずに、書庫のまま入れる', 'none'), ('何巻も入った書庫だけ、解凍して入れる', 'many'), ('すべて解凍して入れる', 'all'))
 
 
-class AddDialog(QDialog):
+class AddDialog(LookDialog):
     """何をどこへ、どんな名前で入れるかの確認。"""
 
-    def __init__(self, parent, pages, page, paths, kinds, found, books, mode, skipped=0, extract='many', start=0, zipped=False):
+    def __init__(self, parent, pages, page, paths, kinds, found, books, mode, skipped=0, extract='many', start=0, zipped=False, homes={}):
+        """homes: {本の path: 並んでいる棚の key}"""
         super().__init__(parent)
+        self.homes, self.extra = homes, {}      # extra: 「足りない巻だけ」で入れない巻 (surplus)
+        self.lacks_only = False
         self.pages, self.page, self.paths, self.kinds, self.books = pages, page, paths, kinds, books
         self.archives = [p for p in paths if kinds[p] == 'file' and unzip.can_extract(p)]
         self.read_name = None   # 読みを推測した名前
@@ -727,6 +878,11 @@ class AddDialog(QDialog):
         buttons = QDialogButtonBox()
         self.ok = buttons.addButton('移動する', QDialogButtonBox.AcceptRole)
         self.ok.setObjectName('primary')
+        self.lack_button = buttons.addButton('足りない巻だけ入れる', QDialogButtonBox.ActionRole)
+        self.lack_button.setObjectName('primary')
+        self.lack_button.setAutoDefault(False)
+        self.lack_button.clicked.connect(lambda: self._accept_lacks())
+        self.lack_button.hide()
         buttons.addButton('キャンセル', QDialogButtonBox.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -737,9 +893,7 @@ class AddDialog(QDialog):
                        self.move.toggled, self.copy.toggled, self.register.toggled,
                        *(e.textChanged for e in [*self.names.values(), *self.works.values()])):
             signal.connect(self._update)
-        self.looker = Looker(self.archives)
-        self.looker.found.connect(self._looked)
-        self._update()
+        self.look(self.archives)
 
     @property
     def mode(self):
@@ -748,10 +902,6 @@ class AddDialog(QDialog):
     @property
     def choice(self):
         return self.combo.currentData()
-
-    def done(self, result):
-        self.looker.stop = True
-        super().done(result)
 
     def _looked(self, path, info):
         self.infos[path] = info
@@ -764,10 +914,19 @@ class AddDialog(QDialog):
             return []
         return [p for p in self.archives if how == 'all' or isinstance(self.infos.get(p), dict) and self.infos[p]['many']]
 
-    def plan(self):
-        return targets(self.paths, self.kinds, self.choice, self.page, self.mode, self.name.text() if self.one_work else '',
+    def _accept_lacks(self):
+        self.lacks_only = True
+        self.accept()
+
+    def plan(self, lacks=None):
+        """lacks: 足りない巻だけを入れるか。省くと、押したボタンのとおり"""
+        paths, infos = self.paths, {p: self.infos[p] for p in self.unpacking()}
+        if self.lacks_only if lacks is None else lacks:
+            infos = {p: without(i, self.extra[p]) if p in self.extra else i for p, i in infos.items()}
+            paths = [p for p in paths if p not in self.extra or p in infos and infos[p]['many'] and members(p, infos[p])]
+        return targets(paths, self.kinds, self.choice, self.page, self.mode, self.name.text() if self.one_work else '',
                        {p: e.text() for p, e in self.names.items() if not e.isHidden()},
-                       {p: self.infos[p] for p in self.unpacking()}, self.child_name(), self.zipped.isChecked(), self.books,
+                       infos, self.child_name(), self.zipped.isChecked(), self.books,
                        {work: e.text() for work, e in self.works.items()})
 
     def can_child(self):
@@ -832,7 +991,7 @@ class AddDialog(QDialog):
         if self.extract.currentData() != 'none':
             waiting = [p for p in self.archives if p not in self.infos]
             if waiting:
-                return '書庫の中を調べています… (あと%d件)' % len(waiting)
+                return '%s (あと%d件)\n待たずに押しても、調べ終わりしだい始めます。' % (LOOKING, len(waiting))
             for p in unpacking:
                 if isinstance(self.infos[p], str):
                     return '解凍できない書庫があります: %s\n%s' % (os.path.basename(p), self.infos[p])
@@ -867,7 +1026,7 @@ class AddDialog(QDialog):
         self.scroll.setFixedHeight(min(rows, 5) * 40)
         self.ok.setText({'register': '登録する', 'copy': 'コピーする', 'move': '移動する'}[self.mode] if not unpacking or
                         len(unpacking) < len(self.paths) else '解凍して入れる')
-        bad, notes = self._problem(unpacking), []
+        bad, notes, care, self.extra, lacks, whole = self._problem(unpacking), [], False, {}, [], False
         if not bad and not register:
             ops = self.plan()
             shown = list(dict.fromkeys(o.dst if o.spread else os.path.dirname(o.dst) for o in ops))
@@ -879,20 +1038,58 @@ class AddDialog(QDialog):
                         ' など' if len(o.tops) > 3 else '')))
             if self.zipped.isChecked() and any(o.how == 'extract' and o.kind == 'folder' and not o.zipped for o in ops):
                 notes.append('※ 入れる場所の中に別の作品のフォルダもあり、zip にすると棚が1つにまとまってしまうので、フォルダのまま入れます。')
+            for p in unpacking:
+                if self.infos[p].get('doubled'):
+                    notes.append(doubled_text(self.infos[p]))
             if unpacking:
                 notes.append('解凍し終えたら、元の書庫はごみ箱へ移します。' if self.mode == 'move' else '元の書庫はそのまま残します。')
             have = twins(self.paths, self.choice, self.books, {p: self.infos[p] for p in unpacking})
             if have:
+                care = True
                 notes.append('※ 同じ巻がすでに棚にあります: ' + '、'.join(have[:3]) + (' など%d冊' % len(have) if len(have) > 3 else '') +
                              '\n　 入れた後に、画面の上の「重複」で見比べて、いらないほうをまとめてごみ箱へ移せます。')
             if not self.child_name() and self.choice.names and any(
                     o.how == 'extract' and o.kind == 'folder' and not o.spread and taken(os.path.dirname(o.dst), self.infos[o.src], o.zipped) for o in ops) \
                     and not self.page['single']:
+                care = True
                 notes.append('※ 同じ名前の巻があるので、上書きしないように、別のフォルダに入れます。棚では、ほかの巻と一緒に並びます。')
-        self.note.setText(bad or '\n'.join(notes))
-        self.note.setStyleSheet('color: #ff9d7a' if bad and not bad.startswith('書庫の中を') else '')
-        self.ok.setEnabled(not bad)
+        looking = bad.startswith(LOOKING)
+        # 全部を入れるのは名前が重なってできなくても、足りない巻だけなら入れられることがある
+        infos = {p: self.infos.get(p) for p in unpacking}
+        if self.choice and not register and not looking and not self.child_name() and all(isinstance(i, dict) for i in infos.values()):
+            self.extra = surplus(self.paths, self.choice, self.books, self.homes, infos)
+            left = [n for p in self.paths for n, _ in members(p, infos.get(p)) if n not in self.extra.get(p, ())]
+            whole = bool(self.extra) and not left       # 入れるものが、すべて棚にある
+            if whole or any(p in infos and infos[p]['many'] for p in self.extra):
+                care, lacks = True, left
+                notes.append(self._lack_note(lacks, infos))
+        self.note.setText('\n'.join([bad] * bool(bad) + notes))
+        self.note.setStyleSheet('color: #ff9d7a' if bad and not looking else '')
+        self.lack_button.setVisible(bool(lacks) or whole)
+        self.lack_button.setText('すべて棚にあります' if whole else '足りない%d冊だけ入れる' % len(lacks))
+        if whole:
+            self.lack_button.setEnabled(False)
+        self.settle(bad, looking, care)
         self.adjustSize()
+
+    def _lack_note(self, lacks, infos):
+        def names(items, limit):
+            return '、'.join(items[:limit]) + (' など%d冊' % len(items) if len(items) > limit else '')
+        if not lacks:
+            return '※ 追加する巻は、すべて棚にあります。足りない巻はないので、入れなくても大丈夫です。'
+        extra = [n for p in self.paths for n, _ in members(p, infos.get(p)) if n in self.extra.get(p, ())]
+        text = '◆「足りない%d冊だけ入れる」を押すと\n　 入れる巻: %s\n　 入れない巻 (棚にあるもの): %s' % (len(lacks), names(lacks, 8), names(extra, 8))
+        orders = [parse_volume(t, self.choice.names[0][1])[0] for p in self.paths for n, t in members(p, infos.get(p)) if n not in self.extra.get(p, ())]
+        if len(set(orders)) < len(orders):
+            text += '\n　 同じ巻が何種類か入っています。どれも入れるので、後で「重複」で見比べてください。'
+        bad = problem(self.plan(True), self.pages, self.books)
+        self.lack_button.setEnabled(not bad)
+        if bad:
+            return text + '\n　 今は入れられません。' + bad
+        if self.mode == 'move':
+            text += '\n　 入れない巻は、元の書庫ごとごみ箱へ移します。'
+        left = [os.path.basename(p) for p in self.extra if p not in infos or not infos[p]['many'] or not members(p, without(infos[p], self.extra[p]))]
+        return text + ('\n　 全部が棚にあるものは、動かさずに残します: ' + names(left, 3) if left else '')
 
 
 def extract_op(page, path, info, to_trash, name=''):
@@ -918,6 +1115,11 @@ def extract_clash(op, used=()):
     return '', over
 
 
+def doubled_text(info):
+    names = [n.rsplit(' - ', 1)[-1] for n in info['doubled']]
+    return '同じ巻が二重に入っているので、片方だけを入れます: %s%s' % ('、'.join(names[:4]), ' など%d冊' % len(names) if len(names) > 4 else '')
+
+
 def split_text(op):
     """「2個に分かれます: 第01巻、第02巻」。配布元の案内などのファイルは数えない"""
     names = [t for t in op.tops if t not in op.loose] or op.tops
@@ -931,7 +1133,7 @@ def made_by(op):
     return {os.path.normcase(os.path.join(op.dst, t)): t in op.loose for t in op.tops}
 
 
-class ExtractDialog(QDialog):
+class ExtractDialog(LookDialog):
     """棚にある書庫を、その場で解凍する確認。"""
 
     def __init__(self, parent, page, path, trash):
@@ -962,13 +1164,7 @@ class ExtractDialog(QDialog):
         layout.addWidget(buttons)
         self.name.textChanged.connect(self._update)
         self.trash.toggled.connect(self._update)
-        self.looker = Looker([path])
-        self.looker.found.connect(self._looked)
-        self._update()
-
-    def done(self, result):
-        self.looker.stop = True
-        super().done(result)
+        self.look([path])
 
     def _looked(self, _, info):
         self.info = info
@@ -978,9 +1174,10 @@ class ExtractDialog(QDialog):
         return extract_op(self.page, self.path, self.info, self.trash.isChecked(), self.name.text())
 
     def _update(self):
-        bad, notes, spread = '', [], False
+        bad, notes, spread, care = '', [], False, False
+        self.ok.setText('解凍する')
         if self.info is None:
-            bad = '書庫の中を調べています…'
+            bad = LOOKING
         elif isinstance(self.info, str):
             bad = '解凍できません。' + self.info
         else:
@@ -991,21 +1188,24 @@ class ExtractDialog(QDialog):
             else:
                 bad, over = extract_clash(op)
                 if over:
+                    care = True
                     notes.append('すでにあるファイルは、中身を確かめてから上書きします: %s\n'
                                  '(中身の違う画像や本なら、上書きせずに止めます)' % '、'.join(over[:3]))
             if self.info['many']:
                 notes.append(split_text(op))
+            if self.info.get('doubled'):
+                notes.append(doubled_text(self.info))
             if not self.trash.isChecked():
                 notes.append('元の書庫は残り、棚ではフォルダのほうだけを出します。「重複」の「展開済みの書庫」で整理できます。'
                              if clean_name(self.name.text()) == item_name(self.path) else
                              '※ フォルダ名を変えると、元の書庫も棚に残ります。')
         self.form.setRowVisible(self.name, not spread)
         self.note.setText(bad or '\n'.join(notes))
-        self.ok.setEnabled(not bad)
+        self.settle(bad, bad == LOOKING, care)
         self.adjustSize()
 
 
-class ExtractManyDialog(QDialog):
+class ExtractManyDialog(LookDialog):
     """何冊かの書庫を、まとめて解凍する確認。解凍できない書庫だけを外して、残りを進められる。"""
 
     def __init__(self, parent, items, trash):
@@ -1049,13 +1249,7 @@ class ExtractManyDialog(QDialog):
         self.binned = {}        # {ドライブ: ごみ箱に今入っている容量}
         self.table.itemChanged.connect(self._update)
         self.trash.toggled.connect(self._update)
-        self.looker = Looker([path for _, path, _ in items])
-        self.looker.found.connect(self._looked)
-        self._update()
-
-    def done(self, result):
-        self.looker.stop = True
-        super().done(result)
+        self.look([path for _, path, _ in items])
 
     def _looked(self, path, info):
         self.infos[path] = info
@@ -1085,7 +1279,7 @@ class ExtractManyDialog(QDialog):
             on = self.table.item(i, 0).checkState() == Qt.Checked
             if info is None:
                 waiting += on
-                text = '書庫の中を調べています…'
+                text = LOOKING
             elif isinstance(info, str):
                 bad = '解凍できません。' + info
             else:
@@ -1113,7 +1307,8 @@ class ExtractManyDialog(QDialog):
             state.setToolTip(bad or text)
             state.setForeground(QColor('#ff8a70') if bad else self.palette().text())
         self.table.blockSignals(False)
-        notes = ['書庫の中を調べています… (あと%d冊)' % waiting if waiting else
+        self.ok.setText('解凍する')
+        notes = ['%s (あと%d冊)  待たずに押しても、調べ終わりしだい始めます。' % (LOOKING, waiting) if waiting else
                  '%d冊を解凍します。%s' % (len(self.ops), '赤い字の%d冊は、解凍せずにそのまま残します。' % refused if refused else '')]
         if over:
             notes.append('すでにあるファイルは、中身を確かめてから上書きします: %s\n'
@@ -1121,4 +1316,4 @@ class ExtractManyDialog(QDialog):
         if not to_trash:
             notes.append('元の書庫は残り、棚ではフォルダのほうだけを出します。「重複」の「展開済みの書庫」で整理できます。')
         self.note.setText('\n'.join(notes))
-        self.ok.setEnabled(bool(self.ops) and not waiting)
+        self.settle(not self.ops, waiting > 0, bool(refused or over))

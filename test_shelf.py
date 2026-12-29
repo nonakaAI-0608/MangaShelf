@@ -8,6 +8,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -2741,6 +2743,92 @@ class Many(unittest.TestCase):
         self.assertEqual(places(works={'甲': '[こ]甲', '乙': ''}), [os.path.join(*x) for x in (('[こ]甲', '甲 01.zip'), ('[こ]甲', '甲 02.zip'), ('乙', '乙 1.zip'))])
         self.assertEqual({os.path.dirname(x) for x in places(works={'甲': '丙', '乙': '丙'})}, {'丙'})
 
+    def test_chapter_folders(self):
+        """話ごとのフォルダに分かれた巻は1冊にまとめ、二重に入っている巻は1つだけ入れる。"""
+        import add_books as A
+        import extract as E
+
+        def chapters(v, *names):
+            return {'%s/%s/%03d.jpg' % (v, c, k): RED + bytes([len(v), i]) * (10 * i + k) for i, c in enumerate(names, 1) for k in range(1, 5)}
+        five, six = ('Raw Chapter 055', 'Raw Chapter 056', 'Raw Chapter 100', 'cover'), ('第69話', '第70話', 'おまけ')
+        files = {**chapters('作品 01-06/作品 v05s', *five), **chapters('作品 01-06/作品 v06', *six),
+                 **{'作品 01-06/作品 v02-06s/' + n[len('作品 01-06/'):]: d for n, d in chapters('作品 01-06/作品 v05s', *five).items()}}
+        plain = {'作品 01-06/作品 v%02d/%d.jpg' % (v, k): RED * v + bytes(k) for v in (1, 2) for k in range(3)}
+        path, work = os.path.join(self.tmp, '作品 01-06.zip'), os.path.join(self.root, '[さ]作品')
+        os.makedirs(work)
+        write_zip(path, {**files, **plain})
+        info = E.inspect(path)
+        self.assertEqual((info['tops'], info['many'], info['doubled']), (['作品 v05s', '作品 v06', '作品 v01', '作品 v02'], True, ['作品 v02-06s - 作品 v05s']))
+        op = A.targets([path], {path: 'file'}, A.Choice('', work), page(self.root), infos={path: info}, zipped=True)[0]
+        worker = A.Worker([op])
+        worker._run()
+        self.assertEqual((worker.errors, sorted(os.listdir(work))), ([], ['作品 v01.zip', '作品 v02.zip', '作品 v05s.zip', '作品 v06.zip']))
+        with zipfile.ZipFile(os.path.join(work, '作品 v05s.zip')) as z:
+            names = sorted(z.namelist())
+            self.assertEqual((len(names), names[0], names[4], names[-1]), (
+                16, '000 - cover - 001.jpg', '001 - Raw Chapter 055 - 001.jpg', '003 - Raw Chapter 100 - 004.jpg'))
+            self.assertEqual(z.read(names[4]), files['作品 01-06/作品 v05s/Raw Chapter 055/001.jpg'])
+        # 番号が同じでも、中身が違えば両方入れる
+        write_zip(path, {**files, **plain, '作品 01-06/作品 v02-06s/作品 v05s/cover/004.jpg': b'x'})
+        self.assertEqual(E.inspect(path)['doubled'], [])
+        one = E.layout(['第%d話/%d.jpg' % (c, k) for c in (1, 2) for k in range(3)])      # 話だけの書庫は、全体で1冊
+        self.assertEqual((one[1], one[0]['第2話/0.jpg']), (False, '001 - 第2話 - 0.jpg'))
+        mixed = E.layout(['%s/%d.jpg' % (v, k) for v in ('第1巻', '第2巻', '第3話') for k in range(3)])
+        self.assertEqual((mixed[1], mixed[0]['第3話/0.jpg']), (True, '第3話/0.jpg'))
+        for title, label in (('作品 v02-06s - 作品 jp v03s', '3'), ('作品 v01-02s - それでも2', '2'), ('作品 01-10 - 作品 第03巻', '3'), ('作品 v01-05 - おまけ', '1'),
+                             ('作品 v07-09 - 13AB.xx', '7'), ('作品 v07-09 - 13AB.xx_作品 第08.5巻 - 13AB.xx', '8.5')):
+            self.assertEqual(L.parse_volume(title, '作品')[1], label)
+
+    def test_chapter_archives(self):
+        """巻の中が話ごとの書庫に分かれていても、1冊にまとめる。"""
+        import io
+        import add_books as A
+        import extract as E
+
+        def packed(n, inner=''):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as z:
+                for k in range(1, 4):
+                    z.writestr('%s%03d.jpg' % (inner, k), RED + bytes([n, k]) * n)
+            return data.getvalue()
+
+        def add(name, files):
+            path, work = os.path.join(self.tmp, name), os.path.join(self.root, '[さ]' + name[:-4])
+            os.makedirs(work)
+            write_zip(path, files)
+            info = E.inspect(path)
+            op = A.targets([path], {path: 'file'}, A.Choice('', work), page(self.root), infos={path: info}, zipped=True)[0]
+            worker = A.Worker([op])
+            worker._run()
+            self.assertEqual(worker.errors, [])
+            result = {}
+            for n in sorted(os.listdir(work)):
+                with zipfile.ZipFile(os.path.join(work, n)) as z:
+                    result[n] = sorted(z.namelist())
+            return result
+        chapters = {'Chapter 100.zip': packed(3), 'Chapter 055.zip': packed(1, 'x/'), 'Chapter 056.zip': packed(2), 'cover.zip': packed(4)}
+        found = add('作品 v05.zip', chapters)
+        self.assertEqual(list(found), ['作品 v05.zip'])
+        self.assertEqual((len(found['作品 v05.zip']), found['作品 v05.zip'][0], found['作品 v05.zip'][3], found['作品 v05.zip'][-1]), (
+            12, '000 - cover - 001.jpg', '001 - Chapter 055 - 001.jpg', '003 - Chapter 100 - 003.jpg'))
+        # 何巻も入った書庫。数字だけの名前は、外側が1巻分の名前なら話とみなす
+        found = add('作品 01-03.zip', {**{'作品 v01/' + n: d for n, d in chapters.items()}, **{'作品 v02/%03d.zip' % i: packed(i) for i in (1, 2)},
+                                     **{'作品 v03/%d.jpg' % i: RED for i in range(3)}})
+        self.assertEqual({n: len(x) for n, x in found.items()}, {'作品 v01.zip': 12, '作品 v02.zip': 6, '作品 v03.zip': 3})
+        found = add('甲 第01巻.zip', {'%03d.zip' % i: packed(i) for i in (1, 2, 10)})
+        self.assertEqual((list(found), found['甲 第01巻.zip'][-1]), (['甲 第01巻.zip'], '002 - 010 - 003.jpg'))
+        # 巻ごとの書庫は、これまでどおり1冊ずつ
+        for title, names in (('乙', ['01.zip', '02.zip']), ('丙 01-02巻', ['丙 01.zip', '丙 02.zip']), ('丁 第01巻', ['丁 第01巻.zip', '丁 第02巻.zip'])):
+            self.assertEqual(E.layout(names, title=title), ({n: n for n in names}, True))
+        # 中の1つが壊れていたら、何も残さず失敗にする
+        path, out = os.path.join(self.tmp, '戊 v01.zip'), os.path.join(self.root, '出力')
+        os.makedirs(out)
+        write_zip(path, {**chapters, 'Chapter 057.zip': b'PK broken'})
+        info = E.inspect(path)
+        with self.assertRaises(E.ExtractError):
+            A.unpack(A.Op(path, out, 'extract', 'folder', True, tuple(info['tops']), info['size']))
+        self.assertEqual(os.listdir(out), [])
+
     def test_same_volume_names(self):
         """棚と同じ名前の巻が入った書庫は、上書きせず、書庫の名前のフォルダに入れる。"""
         import add_books as A
@@ -2901,6 +2989,283 @@ class Many(unittest.TestCase):
         import wikipedia
         self.assertEqual(wikipedia._people('藤子・F・不二雄'), ['藤子・F・不二雄'])
         self.assertEqual(wikipedia._people('中村力斗・野澤ゆき子'), ['中村力斗', '野澤ゆき子'])
+
+
+class Works(unittest.TestCase):
+    """圧縮・解凍・追加を、本棚を止めずに動かす。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        import shelf_app
+        import trash
+        from PySide6.QtWidgets import QMessageBox
+        self.A = shelf_app
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.tmp, self.root, self.bin = temp.name, os.path.join(temp.name, '漫画'), os.path.join(temp.name, 'bin')
+        os.makedirs(self.bin)
+        for i in range(1, 4):
+            write_folder(self.p('[さ]作品', '作品 第%02d巻' % i), {'%d.jpg' % k: RED + bytes([i, k]) for k in range(4)})
+        self.told = []
+
+        def move(path):
+            for _ in range(30):         # 表紙を読んでいる途中なら、少し待つと移せる
+                try:
+                    os.rename(path, os.path.join(self.bin, os.path.basename(path)))
+                    return True
+                except PermissionError:
+                    time.sleep(0.05)
+            return False
+        for target, name, new in ((trash, 'move', move), (trash, 'bin_problem', lambda path, size: ''),
+                                  (QMessageBox, 'information', lambda *a: self.told.append(a[2])),
+                                  (QMessageBox, 'warning', lambda *a: self.told.append(a[2]))):
+            patch = mock.patch.object(target, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+        data = os.path.join(temp.name, 'data')
+        os.makedirs(data)
+        self.w = w = shelf_app.MainWindow(data)
+        self.addCleanup(self.close)
+        w.settings.update(pages=[page(self.root)], show_news=False)
+        w.show()
+        w.rescan()
+        self.until(lambda: w.scanned and not w.scanner.untold)
+
+    def close(self):
+        self.w.tasks.cancel(True)
+        self.until(lambda: not self.w.tasks.busy())
+        self.w.close()
+
+    def p(self, *names):
+        return os.path.join(self.root, *names)
+
+    def until(self, done, seconds=20):
+        end = time.time() + seconds
+        while not done():
+            self.assertLess(time.time(), end, 'いつまでも終わらない')
+            self.app.processEvents()
+            time.sleep(0.005)
+
+    def names(self):
+        return sorted(os.path.relpath(b.path, self.root) for b in self.w.books)
+
+    def idle(self):
+        self.until(lambda: not self.w.tasks.busy() and not self.w.scanner.untold and not self.w.rescan_wanted)
+
+    def test_pack(self):
+        import pack
+        w, real, hold = self.w, pack.make_zip, threading.Event()
+
+        def slow(*args):
+            hold.wait(20)
+            return real(*args)
+        books = sorted(w.books, key=lambda b: b.path)
+        with mock.patch.object(pack, 'ask', lambda *a: True), mock.patch.object(pack, 'make_zip', slow):
+            w._pack(books)
+            self.assertTrue(w.tasks.running() and w.tasks.work_row.isVisible())
+            w._set_read([books[2]], True)       # 作業中に付けた記録も、zip に引き継ぐ
+            w._exclude([books[0].path], '')     # 棚を変える操作は待ってもらう
+            w.undo_add()
+            w.show_settings()
+            self.assertEqual((len(self.told), w.settings['pages'][0]['excludes']), (3, []))
+            w.rescan()                          # 読み直しは、終わってから
+            self.assertEqual((w.scanner.running(), w.rescan_wanted), (False, True))
+            menu = self.A.QMenu(w)
+            menu.addAction('x')
+            menu.popup(w.pos())
+            hold.set()
+            for _ in range(60):
+                self.app.processEvents()
+                time.sleep(0.01)
+            # メニューが出ている間は、元のフォルダにも一覧にも触らない
+            self.assertEqual((os.listdir(self.bin), [b.kind for b in w.books]), ([], ['folder'] * 3))
+            menu.close()
+            w.view.selected = [books[1].path]
+            self.idle()
+        self.assertEqual(self.names(), [os.path.join('[さ]作品', '作品 第%02d巻.zip' % i) for i in (1, 2, 3)])
+        self.assertEqual([w.store.is_read(b) for b in sorted(w.books, key=lambda b: b.path)], [False, False, True])
+        self.assertEqual(w.view.selected, [books[1].path + '.zip'])
+        self.assertEqual(len(os.listdir(self.bin)), 3)
+        self.assertTrue(w.tasks.result.text().startswith('3冊を zip にまとめました。') and w.tasks.result_row.isVisible())
+        self.assertFalse(w.tasks.work_row.isVisible() or w.hold_back())
+
+    def test_queue(self):
+        import add_books as adding
+        import pack
+        w = self.w
+        bundle = self.p('[た]束', '束 01-02巻.zip')
+        write_zip(bundle, {'第%02d巻/%d.jpg' % (v, k): BLUE + bytes([v, k]) for v in (1, 2) for k in range(4)})
+        w.rescan()
+        self.idle()
+        new = os.path.join(self.tmp, '作品 第04巻.zip')
+        write_zip(new, {'%d.jpg' % k: RED for k in range(4)})
+        books = {b.file: b for b in w.books if b.file == bundle}
+        op = adding.extract_op(w._page(), bundle, adding.unzip.inspect(bundle), True)
+        order = []
+        real = adding.Worker._run
+        with mock.patch.object(pack, 'ask', lambda *a: True), \
+                mock.patch.object(adding.Worker, '_run', lambda s: (order.append(s.ops[0].how), real(s))):
+            w._unpack(books, [op], True)
+            w._unpack(books, [op], True)        # 同じ書庫をもう一度頼んでも、2度目は何もしない
+            w._pack([b for b in w.books if b.kind == 'folder'])
+            add = adding.Op(new, self.p('[さ]作品', os.path.basename(new)), 'move', 'file')
+            w.tasks.add(adding.AddTask([add], lambda ops: (ops, []), lambda worker: w._finish_add(worker, w._page(), w._spot())))
+            self.assertEqual(len(w.tasks.waiting), 3)
+            self.idle()
+        self.assertEqual(order, ['extract', 'move'])
+        self.assertEqual(self.names(), [os.path.join('[さ]作品', '作品 第%02d巻.zip' % i) for i in (1, 2, 3, 4)] +
+                         [os.path.join('[た]束', '第%02d巻' % i) for i in (1, 2)])
+        self.assertIn(os.path.basename(bundle), os.listdir(self.bin))
+        self.assertEqual(['書庫が見つかりません' in x for x in w.tasks.details], [True])
+
+    def test_cancel_and_close(self):
+        import pack
+        w, real = self.w, pack.make_zip
+
+        def slow(folder, progress, stopped):
+            while not stopped():
+                time.sleep(0.01)
+            return real(folder, progress, stopped)
+        before = self.names()
+        with mock.patch.object(pack, 'ask', lambda *a: True), mock.patch.object(pack, 'make_zip', slow):
+            w._pack(list(w.books))
+            w._pack(list(w.books))
+            w.tasks.cancel()                    # 今の作業だけ
+            self.until(lambda: not w.tasks.waiting and w.tasks.running())
+            self.assertIn('残りの3冊はそのままです', w.tasks.result.text())
+            with mock.patch.object(self.A, 'confirm', lambda *a: False):
+                w.close()
+            self.assertTrue(w.isVisible() and w.tasks.running() and not w.tasks.current.stop)
+            with mock.patch.object(self.A, 'confirm', lambda *a: True):
+                w.close()
+            self.assertTrue(w.isVisible())      # 片付けてから閉じる
+            self.until(lambda: not w.isVisible())
+        self.assertEqual((sorted(os.path.join('[さ]作品', n) for n in os.listdir(self.p('[さ]作品'))), os.listdir(self.bin)), (before, []))
+
+    def test_only_lacks(self):
+        """何巻も入った書庫から、棚にない巻だけを入れる。"""
+        w = self.w
+        write_folder(self.p('[さ]作品', '作品 カラー版 第05巻'), {'%d.jpg' % k: RED for k in range(4)})
+        w.rescan()
+        self.idle()
+        bundle = os.path.join(self.tmp, '作品 01-06巻.zip')
+
+        def bundled(*names):
+            write_zip(bundle, {**{'作品/%s/%d.jpg' % (n, k): BLUE for n in names for k in range(4)}, '作品/案内.txt': b'x'})
+        bundled('作品 第02巻', '作品 第03巻', '作品 第04巻', '作品 第05巻', '作品 第01巻', '作品 第01巻 小冊子')
+        shown = []
+
+        def press(button):
+            def go():
+                d = self.app.activeModalWidget()
+                self.until(lambda: not d.looking)
+                shown.append((d.lack_button.isVisible(), d.lack_button.text(), d.note.text(), d.lack_button.isEnabled(), d.ok.isEnabled()))
+                getattr(d, button).click() if button else d.reject()
+            return go
+        from PySide6.QtCore import QTimer
+        shelf = w.shelves[0]
+        QTimer.singleShot(0, press('lack_button'))
+        w.add_books([bundle], shelf)
+        self.idle()
+        visible, text, note = shown[-1][:3]
+        # カラー版しかない5巻と、1巻の小冊子は、入れるほうに回す
+        self.assertEqual((visible, text), (True, '足りない3冊だけ入れる'))
+        self.assertIn('入れない巻 (棚にあるもの): 作品 第02巻、作品 第03巻、作品 第01巻', note)
+        self.assertEqual(w.tasks.details, [])
+        folder = self.p('[さ]作品', '作品 01-06巻')         # 1巻のフォルダが棚と同じ名前なので、別のフォルダに入る
+        where = folder if os.path.isdir(folder) else self.p('[さ]作品')
+        self.assertEqual({'作品 第04巻.zip', '作品 第05巻.zip'} <= set(os.listdir(where)), True)
+        self.assertFalse(any(os.path.exists(os.path.join(folder, '作品 第0%d巻%s' % (n, e))) for n in (2, 3) for e in ('', '.zip')))
+        self.assertEqual((os.path.exists(bundle), os.listdir(self.bin)), (False, [os.path.basename(bundle)]))
+        self.assertTrue(all(b.kind == 'folder' for b in w.books if b.path.endswith(('第02巻', '第03巻'))))
+        bundled('作品 第02巻', '作品 第03巻')               # 全部ある
+        QTimer.singleShot(0, press(''))
+        w.add_books([bundle], w.shelves[0])
+        self.assertEqual((*shown[-1][:2], *shown[-1][3:]), (True, 'すべて棚にあります', False, True))      # 押せないボタンで知らせる
+        self.assertIn('足りない巻はない', shown[-1][2])
+        self.assertTrue(os.path.exists(bundle))
+        bundled('作品 第02巻', '作品 第07巻')               # 名前が重ならなければ、作品のフォルダへ直接入る。コピーなら書庫は残す
+        other = os.path.join(self.tmp, '作品 第03巻.zip')   # 1冊だけのファイルも、棚にあれば動かさない
+        write_zip(other, {'%d.jpg' % k: RED for k in range(4)})
+        w.settings.update(add_mode='copy')
+        QTimer.singleShot(0, press('lack_button'))
+        w.add_books([bundle, other], w.shelves[0])
+        self.idle()
+        self.assertTrue(os.path.exists(self.p('[さ]作品', '作品 第07巻.zip')) and os.path.exists(bundle) and os.path.exists(other))
+        self.assertFalse(os.path.exists(self.p('[さ]作品', '作品 第03巻.zip')) or os.path.exists(self.p('[さ]作品', '作品 第02巻.zip')))
+        self.assertIn('動かさずに残します: 作品 第03巻.zip', shown[-1][2])
+
+    def test_surplus(self):
+        """ほかの子棚の同じ番号と、何巻かをまとめた本は、棚にあるものとして数えない。"""
+        import add_books as adding
+        books = self.w.books
+        key = books[0].series_key
+        names = ['作品 第01巻', '作品 第02巻', '作品 第02-03巻', '作品 おまけ']
+        info = {'tops': names + ['案内.txt'], 'loose': ['案内.txt'], 'many': True, 'sizes': {n: 10 for n in names + ['案内.txt']}, 'size': 50}
+        path = os.path.join(self.tmp, '作品.zip')
+        write_zip(path, {'a.jpg': RED})
+
+        def find(homes, choice=adding.Choice('', self.root, [[key, '作品']])):
+            return adding.surplus([path], choice, books, homes, {path: info})
+        homes = {b.path: key for b in books}
+        self.assertEqual(find(homes), {path: {'作品 第01巻', '作品 第02巻'}})     # 「02-03巻」は入れるほうに回す
+        first = min(b.path for b in books)
+        self.assertNotIn('作品 第01巻', find({**homes, first: key + '//1'}).get(path, ()))
+        self.assertEqual(find(homes, adding.Choice('', self.root)), {})
+        # 同じ巻が違う名前で何冊も入っていても、棚にあれば入れない
+        tops = ['作品 第01巻', '作品 v01', '作品 01b', '作品 第01巻 小冊子', '作品 v09', '作品 第09巻']
+        many = {'tops': tops, 'loose': [], 'many': True, 'sizes': dict.fromkeys(tops, 10), 'size': 60}
+        self.assertEqual(adding.surplus([path], adding.Choice('', self.root, [[key, '作品']]), books, homes, {path: many}), {path: set(tops[:3])})
+        self.assertEqual(adding.without(info, {'作品 第01巻'})['size'], 40)
+        E, out = adding.unzip, os.path.join(self.tmp, 'out')
+        write_zip(path, {'%s/%d.jpg' % (n, k): RED for n in names[:2] for k in range(3)})
+        os.makedirs(out)
+        E.unpack(path, out, lambda n: None, ['作品 第02巻'])
+        self.assertEqual(os.listdir(out), ['作品 第02巻'])
+
+    def test_press_early(self):
+        """中を調べ終わる前に押しても、問題がなければ終わりしだい始める。"""
+        import add_books as adding
+        paths = [os.path.join(self.tmp, '新作 第%02d巻.zip' % i) for i in (1, 2, 3)]
+        for p in paths:
+            write_zip(p, {'%d.jpg' % k: RED for k in range(4)})
+        w, real, started = self.w, subprocess.Popen, []
+
+        def dialog(paths, shelf=None):
+            kinds = {p: adding.kind_of(p) for p in paths}
+            found = adding.choices(w.settings['pages'], w._page(), shelf.names if shelf else None, shelf.name if shelf else '', w.books, kinds,
+                                   w.settings['renames'], w.settings['children'], w.store.places)
+            d = adding.AddDialog(w, w.settings['pages'], w._page(), paths, kinds, found, w.books, 'move')
+            d.show()
+            self.assertTrue(d.looking and d.ok.isEnabled())
+            d.accept()
+            self.assertTrue(d.isVisible() and not d.ok.isEnabled())
+            return d
+
+        def popen(*args, **more):
+            started.append(args)
+            return real(*args, **more)
+        with mock.patch.object(adding.unzip.subprocess, 'Popen', popen):
+            d = dialog(paths)
+            self.until(lambda: not d.isVisible())
+        self.assertEqual((d.result(), len(started), len(d.infos)), (1, 1, 3))      # 3冊とも、1つの裏方で調べる
+        again = os.path.join(self.tmp, '作品 第01巻.zip')       # 同じ巻がある。始めずに、注意を見せる
+        write_zip(again, {'%d.jpg' % k: RED for k in range(4)})
+        d = dialog([again], w.shelves[0])
+        self.until(lambda: not d.looking)
+        self.app.processEvents()
+        self.assertTrue(d.isVisible() and d.ok.isEnabled() and not d.going and '同じ巻がすでに棚にあります' in d.note.text())
+        d.reject()
+        many = adding.ExtractManyDialog(w, [(w._page(), p, p) for p in paths], False)
+        many.show()
+        many.accept()
+        self.assertTrue(many.isVisible())
+        self.until(lambda: not many.isVisible())
+        self.assertEqual((many.result(), len(many.ops)), (1, 3))
 
 
 if __name__ == '__main__':

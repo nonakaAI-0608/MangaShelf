@@ -6,20 +6,20 @@
 import ctypes
 import hashlib
 import os
-import queue
 import shutil
 import stat
 import threading
 import time
 import zipfile
 
-from PySide6.QtCore import QEventLoop, Qt, QTimer
-from PySide6.QtWidgets import QMessageBox, QProgressDialog
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QMessageBox
 
 import trash
 from add_books import TEMP, Stopped
 from extract import JUNK, ExtractError, compare
 from library import ARCHIVE_EXTS, BOOK_EXTS, is_under, split_folder_name, split_tag
+from tasks import Task
 
 CHUNK = 1 << 20
 SPARE = 200 * 2 ** 20       # ドライブに残しておく空き
@@ -299,79 +299,78 @@ def ask(parent, ready, refused):
     return box.clickedButton() is yes
 
 
-def run(parent, ready, finished):
-    """進み具合を出しながらまとめる。1冊ごとに finished(本, 書庫) を呼ぶ。(できた本, できなかった本 [(本, 理由)]) を返す。"""
-    total = max(1, sum(s for _, s in ready) * 2)        # 書くのと、読み直すの
-    state = {'size': 0, 'stop': False, 'now': '', 'over': False}
-    made, failed, waiting = [], [], queue.Queue()
+class PackTask(Task):
+    """本棚を止めずに、1冊ずつまとめる。元のフォルダをごみ箱へ移すのと、本棚の入れ替えは、確認画面などが閉じているときに行う。"""
+    after_scan = True
 
-    def progress(size):
-        state['size'] += size
+    def __init__(self, ready, current, finished, ended):
+        """ready: plan の結果 / current(): (棚にあるすべての本, 同人誌モードの本棚の番号) / finished(本, 書庫): 1冊ごとに呼ぶ / ended(作業)"""
+        super().__init__()
+        self.ready, self.current, self.finished, self.ended = ready, current, finished, ended
+        self.count = len(ready)
+        self.made, self.failed = [], []         # できた本 / できなかった本 [(本, 理由)]
+        self.asking, self.go = False, threading.Event()         # ごみ箱へ移してよいか
+        self.result, self.turn = None, threading.Event()        # 入れ替えを待っている (本, 書庫)
 
-    def work():
-        for i, (b, size) in enumerate(ready):
-            if state['stop']:
-                break
-            start, state['now'] = state['size'], '%d / %d冊  %s' % (i + 1, len(ready), b.title)
-            result = None
+    def prepare(self):
+        self.books, self.single = self.current()
+        books = {b.path: b for b in self.books}
+        self.failed += [(b, '棚に見つかりません。前の作業で変わった本です') for b, _ in self.ready if b.path not in books]
+        self.ready = [(books[b.path], size) for b, size in self.ready if b.path in books]
+        return bool(self.ready)
+
+    def work(self):
+        if self.waited:         # 前の作業で、ごみ箱やドライブの空きが変わっている
+            self.now = 'フォルダの中を確かめています…'
+            found = plan([b for b, _ in self.ready], self.books, lambda done: not self.stop, self.single)
+            if found is None:
+                return
+            self.ready = found[0]
+            self.failed += found[1]
+        self.total = sum(s for _, s in self.ready) * 2          # 書くのと、読み直すの
+        for i, (b, size) in enumerate(self.ready):
+            if self.stop:
+                return
+            start, self.now = self.size, 'zip にまとめています  %d / %d冊  %s' % (i + 1, len(self.ready), b.title)
             try:
-                stopped = lambda: state['stop']         # noqa: E731
-                result = use_twin(b.path, progress, stopped) or (None, make_zip(b.path, progress, stopped))
+                self._pack(b)
             except Stopped:
-                break
+                return
             except ExtractError as e:
-                failed.append((b, '同じ名前の書庫を確かめられませんでした (%s)' % e))
+                self.failed.append((b, '同じ名前の書庫を確かめられませんでした (%s)' % e))
             except Exception as e:
-                failed.append((b, '使用中か、書き込めない場所です' if isinstance(e, PermissionError) else str(e)))
-            state['size'] = start + size * 2
-            if result:
-                turn = threading.Event()
-                waiting.put((b, result, turn))
-                turn.wait()             # ごみ箱へ移し終えてから次へ。zip だけできた本を溜めない
-        state['over'] = True
+                self.failed.append((b, '使用中か、書き込めない場所です' if isinstance(e, PermissionError) else str(e)))
+            self.size = start + size * 2
 
-    box = QProgressDialog('準備しています…', '中止', 0, 1000, parent)
-    box.setWindowTitle('zip にまとめています')
-    box.setWindowModality(Qt.ApplicationModal)
-    box.setMinimumWidth(460)
-    box.setMinimumDuration(0)
-    box.setAutoClose(False)
-    box.setAutoReset(False)
-    loop, timer, busy = QEventLoop(), QTimer(interval=60), [False]
+    def _pack(self, b):
+        def stopped():
+            return self.stop
+        archive, before = use_twin(b.path, self.add_size, stopped) or (None, make_zip(b.path, self.add_size, stopped))
+        self.go.clear()
+        self.asking = True
+        while not self.go.wait(0.1):
+            if self.stop:
+                self.asking = False
+                if not archive:
+                    os.remove(target(b.path))
+                raise Stopped
+        replace(b.path, before, archive)
+        self.turn.clear()
+        self.result = b, archive or target(b.path)
+        self.turn.wait()        # 本棚を入れ替えてから次へ。zip だけできた本を溜めない
 
-    def tick():
-        if busy[0]:
-            return
-        busy[0] = True
-        try:
-            state['stop'] = state['stop'] or box.wasCanceled()
-            box.setLabelText('中止しています…' if state['stop'] else state['now'])
-            box.setValue(min(999, int(1000 * state['size'] / total)))
-            over = state['over']            # 先に見る。後で見ると、最後の1冊を残して終わることがある
-            while not waiting.empty():
-                b, (archive, before), turn = waiting.get()
-                path = archive or target(b.path)
-                try:
-                    replace(b.path, before, archive)
-                    finished(b, path)
-                    made.append(b)
-                except Exception as e:
-                    failed.append((b, str(e)))
-                    if os.path.lexists(path) and not os.path.isdir(b.path):
-                        made.append(b)
-                finally:
-                    turn.set()
-            if over:
-                loop.quit()
-        finally:
-            busy[0] = False
-    timer.timeout.connect(tick)
-    thread = threading.Thread(target=work, daemon=True)
-    thread.start()
-    timer.start()
-    loop.exec()
-    timer.stop()
-    thread.join()
-    box.close()
-    box.deleteLater()
-    return made, failed
+    def tick(self):
+        if self.asking:
+            self.asking = False
+            self.go.set()
+        if self.result:
+            (b, path), self.result = self.result, None
+            try:
+                self.finished(b, path)
+            except Exception as e:
+                self.failed.append((b, 'zip はできましたが、記録を引き継げませんでした (%s)' % e))
+            self.made.append(b)
+            self.turn.set()
+
+    def finish(self):
+        self.ended(self)

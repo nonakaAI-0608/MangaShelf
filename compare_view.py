@@ -382,6 +382,8 @@ class CompareWindow(QDialog):
 
     def _trash(self, pane):
         import trash
+        if self.main.hold_back(self):
+            return
         warning = '同じ絵のページが見つかっていない組です。中身の違う本かもしれません。' if self.failed else ''
         others = [p.book for p in self.panes if p is not pane]
         if trash.ask_and_move(self, self.main, pane.book, others, warning):
